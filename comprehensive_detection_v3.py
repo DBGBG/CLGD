@@ -702,11 +702,18 @@ def full_detection(df, instance_name, speed_avg=None, group_avg_values=None):
                 diff = window_values[-1] - window_values[0]
 
                 # 判断是否为持续上升趋势
+                # 增加窗口内最小电流限制，避免停机重启时从0A上升的误报
                 if (slope > trend_threshold_slope and
                     abs(diff) > trend_threshold_diff and
                     window_values[0] > trend_min_current and
                     window_values[-1] < trend_max_current and
+                    np.min(window_values) > 2.0 and
                     r_value ** 2 > 0.2):
+
+                    # 检查窗口前60秒内是否有停机状态，避免重启误报
+                    if i > 60 and np.any(current_values[max(0, i-60):i] < 2.0):
+                        i += 1
+                        continue
 
                     # 找到趋势区间的起点和终点
                     start_idx = i
