@@ -55,6 +55,12 @@ CONFIG = {
     'block_relative_threshold': 1.30,  # 高于组内平均值30%
     'block_diff_threshold': 5.0,       # 差值大于5.0A
     'block_min_duration': 3,           # 持续3秒
+    # 趋势报警（电流持续上升）
+    'trend_min_duration': 60,        # 最小持续60秒
+    'trend_threshold_slope': 0.002,   # 斜率阈值（A/秒）
+    'trend_threshold_diff': 0.5,      # 总变化量阈值（A）
+    'trend_min_current': 3.5,         # 最小电流阈值
+    'trend_max_current': 15.0,      # 最大电流阈值（避免停机后重启误报）
     # 孤立森林
     'if_n_estimators': 100,
     'if_percentile': 80,
@@ -674,6 +680,68 @@ def full_detection(df, instance_name, speed_avg=None, group_avg_values=None):
             else:
                 i += 1
 
+    # 11. 趋势报警（电流持续上升检测）
+    # 当卡阻条件不满足但电流持续上升时，作为补充检测
+    try:
+        trend_min_duration = CONFIG.get('trend_min_duration', 60)
+        trend_threshold_slope = CONFIG.get('trend_threshold_slope', 0.002)
+        trend_threshold_diff = CONFIG.get('trend_threshold_diff', 0.5)
+        trend_min_current = CONFIG.get('trend_min_current', 3.5)
+        trend_max_current = CONFIG.get('trend_max_current', 15.0)
+        window_size = trend_min_duration  # 使用配置的最小持续时间作为窗口大小
+
+        if len(current_values) >= window_size:
+            from scipy import stats
+            i = 0
+            while i <= len(current_values) - window_size:
+                window_values = current_values[i:i+window_size]
+                window_times = np.arange(window_size)
+
+                # 线性回归计算斜率
+                slope, _, r_value, _, _ = stats.linregress(window_times, window_values)
+                diff = window_values[-1] - window_values[0]
+
+                # 判断是否为持续上升趋势
+                if (slope > trend_threshold_slope and
+                    abs(diff) > trend_threshold_diff and
+                    window_values[0] > trend_min_current and
+                    window_values[-1] < trend_max_current and
+                    r_value ** 2 > 0.2):
+
+                    # 找到趋势区间的起点和终点
+                    start_idx = i
+                    while start_idx > 0 and current_values[start_idx] > current_values[start_idx - 1] - 0.3:
+                        start_idx -= 1
+
+                    end_idx = i + window_size - 1
+                    while end_idx < len(current_values) - 1 and current_values[end_idx] < current_values[end_idx + 1] + 0.3:
+                        end_idx += 1
+
+                    # 计算扩展后的变化量和斜率
+                    extended_diff = current_values[end_idx] - current_values[start_idx]
+                    extended_duration = (time_index[end_idx] - time_index[start_idx]).total_seconds()
+
+                    # 添加趋势报警
+                    detection_results.append({
+                        'start_idx': start_idx,
+                        'end_idx': end_idx,
+                        'start_time': time_index[start_idx],
+                        'end_time': time_index[end_idx],
+                        'duration': extended_duration,
+                        'alert_type': '电流持续升高',
+                        'slope': float(slope),
+                        'diff': float(extended_diff),
+                    })
+                    logger.info(f"{instance_name} 检测到电流持续升高: {time_index[start_idx]} ~ {time_index[end_idx]}, "
+                                f"持续{extended_duration:.0f}秒, 斜率{slope:.4f}A/s, 变化量{extended_diff:.2f}A")
+
+                    # 跳过已检测的趋势区间，避免重复
+                    i = end_idx + 1
+                else:
+                    i += 1
+    except Exception as e:
+        logger.warning(f"{instance_name} 趋势检测失败: {e}")
+
     return detection_results
 
 # ==================== 共性问题分析（修复：支持多种类型） ====================
@@ -957,6 +1025,10 @@ def run_detection(db_connector=None):
                     alert_time = datetime.datetime.now()
                     if '跳闸' in alert['alert_type']:
                         desc = f"{instance_name} 检测到{alert['alert_type']}，电流小于{CONFIG['zero_threshold']}A，持续 {alert['duration']:.1f} 秒"
+                    elif '趋势' in alert['alert_type'] or '升高' in alert['alert_type']:
+                        slope = alert.get('slope', 0)
+                        diff = alert.get('diff', 0)
+                        desc = f"{instance_name} 检测到{alert['alert_type']}，斜率{slope:.4f}A/s，变化量{diff:.2f}A，持续 {alert['duration']:.1f} 秒"
                     else:
                         desc = f"{instance_name} 检测到{alert['alert_type']}，电流大于{CONFIG['high_threshold']}A，持续 {alert['duration']:.1f} 秒"
 
