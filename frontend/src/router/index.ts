@@ -22,18 +22,24 @@ const router = createRouter({
           component: () => import('@/views/Monitor.vue'),
           meta: { title: '参数监控' },
         },
+        */
         {
           path: 'history',
-          name: 'History',
-          component: () => import('@/views/History.vue'),
-          meta: { title: '历史数据' },
+          name: 'HistoryChart',
+          component: () => import('@/views/HistoryChart.vue'),
+          meta: { title: '历史曲线' },
         },
-        */
         {
           path: 'alarm',
           name: 'Alarm',
           component: () => import('@/views/Alarm.vue'),
           meta: { title: '报警管理' },
+        },
+        {
+          path: 'roller-status',
+          name: 'RollerStatus',
+          component: () => import('@/views/RollerStatus.vue'),
+          meta: { title: '辊道状态' },
         },
         /*
         {

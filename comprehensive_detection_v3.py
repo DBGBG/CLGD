@@ -625,6 +625,38 @@ def full_detection(df, instance_name, speed_avg=None, group_avg_values=None):
             else:
                 i += 1
 
+    # 9.5 卡阻早期预警：电流>6A且趋势上升
+    early_warning_threshold = 6.0
+    early_warning_duration = 5
+    i = 0
+    while i < len(current_values) - early_warning_duration:
+        if current_values[i] > early_warning_threshold:
+            # 取5秒窗口，用线性回归判断趋势
+            window_values = current_values[i:i + early_warning_duration + 1]
+            x = np.arange(len(window_values))
+            slope = np.polyfit(x, window_values, 1)[0]
+            # 斜率>0表示上升趋势
+            if slope > 0:
+                j = i + early_warning_duration
+                # 找到趋势上升的结束位置（斜率<=0或结束）
+                while j < len(current_values) - 1:
+                    next_window = current_values[j:j + early_warning_duration + 1]
+                    if len(next_window) < early_warning_duration + 1:
+                        break
+                    next_slope = np.polyfit(np.arange(len(next_window)), next_window, 1)[0]
+                    if next_slope <= 0:
+                        break
+                    j += 1
+                detection_results.append({
+                    'start_idx': i, 'end_idx': min(j, len(current_values) - 1),
+                    'start_time': time_index[i], 'end_time': time_index[min(j, len(current_values) - 1)],
+                    'duration': (time_index[min(j, len(current_values) - 1)] - time_index[i]).total_seconds(),
+                    'alert_type': '卡阻预警',
+                })
+                i = j + 1
+                continue
+        i += 1
+
     # 10. 卡阻报警（加入转速辅助判断 + 基于组内平均值的相对阈值）
     # 如果有转速数据且转速极低，可能是产线减速而非卡阻，降低误报
     skip_block = False

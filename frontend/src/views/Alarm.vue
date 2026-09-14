@@ -16,6 +16,18 @@
           <el-radio-button value="unconfirmed">未确认</el-radio-button>
           <el-radio-button value="confirmed">已确认</el-radio-button>
         </el-radio-group>
+        <el-date-picker
+          v-model="dateRange"
+          type="datetimerange"
+          range-separator="至"
+          start-placeholder="开始时间"
+          end-placeholder="结束时间"
+          value-format="YYYY-MM-DD HH:mm:ss"
+          :shortcuts="dateShortcuts"
+          @change="handleFilterChange"
+          style="margin-left: 16px; width: 380px"
+        />
+        <el-button v-if="dateRange" type="primary" link @click="clearDateRange">清除时间</el-button>
       </div>
       <el-table :data="paginatedAlarmData" stripe border v-loading="loading">
         <el-table-column prop="alertTime" label="报警时间" width="180">
@@ -54,8 +66,15 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="150" fixed="right">
+        <el-table-column label="操作" width="220" fixed="right">
           <template #default="{ row }">
+            <el-button
+              type="success"
+              size="small"
+              @click="handleViewChart(row)"
+            >
+              曲线
+            </el-button>
             <el-button
               type="primary"
               size="small"
@@ -77,13 +96,34 @@
         :total="total"
       />
     </el-card>
+
+    <!-- 历史曲线弹层 -->
+    <el-dialog
+      v-model="chartDialogVisible"
+      :title="`电流历史曲线 · ${chartAlarm?.instanceName || ''} · ${chartAlarm?.alertType || ''}`"
+      width="900px"
+      top="5vh"
+      @closed="handleChartClosed"
+    >
+      <div v-loading="chartLoading" class="chart-wrapper">
+        <div ref="chartRef" class="chart-container"></div>
+        <el-empty v-if="!chartLoading && chartEmpty" description="该时间段无历史电流数据" />
+      </div>
+      <div class="chart-info" v-if="chartAlarm">
+        <span>报警时间：{{ formatDateTime(chartAlarm.alertTime) }}</span>
+        <span>告警区间：{{ formatDateTime(chartAlarm.startTime) }} ~ {{ formatDateTime(chartAlarm.endTime) }}</span>
+        <span>持续：{{ chartAlarm.duration?.toFixed(1) }}s</span>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import axios from 'axios'
+import * as echarts from 'echarts'
+import { getRollerHistory, getCurrentData } from '@/api/dashboard'
 
 interface AlarmItem {
   id: number
@@ -104,9 +144,209 @@ const pageSize = ref(10)
 const total = ref(0)
 const loading = ref(false)
 const filterStatus = ref('')
+const dateRange = ref<[string, string] | null>(null)
+
+const dateShortcuts = [
+  {
+    text: '今天',
+    value: () => {
+      const start = new Date()
+      start.setHours(0, 0, 0, 0)
+      const end = new Date()
+      end.setHours(23, 59, 59, 999)
+      return [start, end]
+    },
+  },
+  {
+    text: '最近7天',
+    value: () => {
+      const end = new Date()
+      end.setHours(23, 59, 59, 999)
+      const start = new Date()
+      start.setDate(start.getDate() - 6)
+      start.setHours(0, 0, 0, 0)
+      return [start, end]
+    },
+  },
+  {
+    text: '最近30天',
+    value: () => {
+      const end = new Date()
+      end.setHours(23, 59, 59, 999)
+      const start = new Date()
+      start.setDate(start.getDate() - 29)
+      start.setHours(0, 0, 0, 0)
+      return [start, end]
+    },
+  },
+  {
+    text: '本月',
+    value: () => {
+      const now = new Date()
+      const start = new Date(now.getFullYear(), now.getMonth(), 1)
+      const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
+      return [start, end]
+    },
+  },
+  {
+    text: '上月',
+    value: () => {
+      const now = new Date()
+      const start = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+      const end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999)
+      return [start, end]
+    },
+  },
+]
 
 const alarmData = ref<AlarmItem[]>([])
 let refreshTimer: ReturnType<typeof setInterval> | null = null
+
+// ========== 历史曲线弹层 ==========
+const chartDialogVisible = ref(false)
+const chartLoading = ref(false)
+const chartEmpty = ref(false)
+const chartAlarm = ref<AlarmItem | null>(null)
+const chartRef = ref<HTMLDivElement>()
+let chart: echarts.ECharts | null = null
+
+// 辊道名 → attr_id 映射
+const rollerAttrMap = ref<Record<string, number>>({})
+
+const loadRollerAttrMap = async () => {
+  try {
+    const res = await getCurrentData() as any
+    if (!res.data) return
+    Object.values(res.data).forEach((item: any) => {
+      if (item.instance_name && item.attr_id) {
+        rollerAttrMap.value[item.instance_name] = item.attr_id
+      }
+    })
+  } catch (e) {
+    console.error('加载辊道映射失败:', e)
+  }
+}
+
+const handleViewChart = async (row: AlarmItem) => {
+  chartAlarm.value = row
+  chartDialogVisible.value = true
+  chartLoading.value = true
+  chartEmpty.value = false
+
+  await nextTick()
+
+  // 查找 attr_id
+  let attrId = row.attrId
+  if (!attrId) {
+    attrId = rollerAttrMap.value[row.instanceName]
+  }
+  if (!attrId) {
+    chartLoading.value = false
+    chartEmpty.value = true
+    return
+  }
+
+  // 时间范围：报警时间前后 30 分钟
+  const alertTime = new Date(row.alertTime).getTime()
+  const startTime = new Date(alertTime - 30 * 60 * 1000).toISOString()
+  const endTime = new Date(alertTime + 30 * 60 * 1000).toISOString()
+
+  try {
+    const res = await getRollerHistory(attrId, startTime, endTime) as any
+    const pts = (res.data || []).sort((a: any, b: any) =>
+      new Date(a.recordTime).getTime() - new Date(b.recordTime).getTime()
+    )
+    if (pts.length === 0) {
+      chartEmpty.value = true
+      return
+    }
+    await nextTick()
+    renderAlarmChart(pts, row)
+  } catch (e) {
+    console.error('获取历史曲线失败:', e)
+    chartEmpty.value = true
+  } finally {
+    chartLoading.value = false
+  }
+}
+
+const renderAlarmChart = (pts: any[], alarm: AlarmItem) => {
+  if (!chartRef.value) return
+  if (chart) chart.dispose()
+  chart = echarts.init(chartRef.value)
+
+  const data = pts.map((p: any) => [new Date(p.recordTime).getTime(), Number(p.currentValue)])
+  const alarmStart = alarm.startTime ? new Date(alarm.startTime).getTime() : null
+  const alarmEnd = alarm.endTime ? new Date(alarm.endTime).getTime() : null
+  const alertTime = new Date(alarm.alertTime).getTime()
+
+  chart.setOption({
+    tooltip: {
+      trigger: 'axis',
+      formatter: (params: any) => {
+        const t = new Date(params[0].value[0])
+        const pad = (n: number) => String(n).padStart(2, '0')
+        const timeStr = `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`
+        return `<div style="font-size:12px">${timeStr}<br/>${params[0].marker} 电流: <b>${Number(params[0].value[1]).toFixed(2)} A</b></div>`
+      },
+    },
+    grid: { left: '6%', right: '3%', top: '8%', bottom: '18%', containLabel: true },
+    xAxis: {
+      type: 'time',
+      axisLabel: { color: '#666', fontSize: 10 },
+      axisLine: { lineStyle: { color: '#dcdfe6' } },
+    },
+    yAxis: {
+      type: 'value',
+      name: '电流 (A)',
+      nameTextStyle: { color: '#999', fontSize: 11 },
+      axisLabel: { color: '#666', fontSize: 10 },
+      splitLine: { lineStyle: { type: 'dashed', color: '#ebeef5' } },
+    },
+    dataZoom: [
+      { type: 'slider', start: 0, end: 100, height: 24, bottom: 4 },
+      { type: 'inside', start: 0, end: 100 },
+    ],
+    series: [
+      {
+        name: alarm.instanceName,
+        type: 'line',
+        smooth: true,
+        showSymbol: false,
+        lineStyle: { width: 2, color: '#409eff' },
+        itemStyle: { color: '#409eff' },
+        areaStyle: {
+          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+            { offset: 0, color: '#409eff26' },
+            { offset: 1, color: '#409eff05' },
+          ]),
+        },
+        markArea: alarmStart && alarmEnd ? {
+          silent: true,
+          data: [[
+            { xAxis: alarmStart, itemStyle: { color: '#f56c6c20' }, label: { show: true, position: 'top', formatter: '告警区间', color: '#f56c6c', fontSize: 10 } },
+            { xAxis: alarmEnd },
+          ]],
+        } : undefined,
+        markLine: {
+          silent: true,
+          data: [
+            { xAxis: alertTime, label: { formatter: '报警时刻', color: '#e6a23c', fontSize: 10 }, lineStyle: { color: '#e6a23c', type: 'solid', width: 2 } },
+          ],
+        },
+        data,
+      },
+    ],
+  })
+}
+
+const handleChartClosed = () => {
+  if (chart) {
+    chart.dispose()
+    chart = null
+  }
+  chartAlarm.value = null
+}
 
 const paginatedAlarmData = computed(() => {
   const start = (page.value - 1) * pageSize.value
@@ -138,12 +378,16 @@ const formatDateTime = (dateTime: string | Date | null) => {
 }
 
 // 获取报警数据
-const fetchAlarms = async () => {
-  loading.value = true
+const fetchAlarms = async (silent = false) => {
+  if (!silent) loading.value = true
   try {
     const params: Record<string, string> = {}
     if (filterStatus.value) {
       params.status = filterStatus.value
+    }
+    if (dateRange.value) {
+      params.startTime = dateRange.value[0]
+      params.endTime = dateRange.value[1]
     }
     const response = await axios.get('/api/alarms', { params })
     if (response.data.code === 0) {
@@ -174,6 +418,11 @@ const fetchAlarms = async () => {
 const handleFilterChange = () => {
   page.value = 1
   fetchAlarms()
+}
+
+const clearDateRange = () => {
+  dateRange.value = null
+  handleFilterChange()
 }
 
 // 确认单条报警
@@ -267,9 +516,10 @@ const handleClearAll = async () => {
 
 onMounted(() => {
   fetchAlarms()
+  loadRollerAttrMap()
   // 定时刷新数据（每 5 秒）
   refreshTimer = setInterval(() => {
-    fetchAlarms()
+    fetchAlarms(true)
   }, 5000)
 })
 onUnmounted(() => {
@@ -278,7 +528,16 @@ onUnmounted(() => {
     clearInterval(refreshTimer)
     refreshTimer = null
   }
+  // 销毁图表
+  if (chart) {
+    chart.dispose()
+    chart = null
+  }
+  window.removeEventListener('resize', handleResize)
 })
+
+const handleResize = () => { chart?.resize() }
+window.addEventListener('resize', handleResize)
 </script>
 
 <style scoped>
@@ -300,5 +559,25 @@ onUnmounted(() => {
 .pagination {
   margin-top: 20px;
   justify-content: flex-end;
+}
+
+.chart-wrapper {
+  min-height: 360px;
+}
+
+.chart-container {
+  width: 100%;
+  height: 380px;
+}
+
+.chart-info {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 10px 0 4px;
+  border-top: 1px solid #eee;
+  margin-top: 12px;
+  font-size: 12px;
+  color: #888;
 }
 </style>

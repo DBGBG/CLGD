@@ -1,9 +1,9 @@
 <template>
   <div class="dashboard">
     <!-- 顶部统计卡片 -->
-    <el-row :gutter="16" class="stat-row">
+    <el-row :gutter="12" class="stat-row">
       <!-- 设备统计 -->
-      <el-col :xs="24" :sm="12" :lg="8">
+      <el-col :xs="24" :sm="12" :lg="5">
         <el-card class="stat-card" shadow="hover" :body-style="{ padding: '12px' }">
           <div class="card-title">设备统计</div>
           <div class="equip-stats">
@@ -40,7 +40,7 @@
       </el-col>
 
       <!-- 报警统计 -->
-      <el-col :xs="24" :sm="12" :lg="8">
+      <el-col :xs="24" :sm="12" :lg="6">
         <el-card class="stat-card" shadow="hover" :body-style="{ padding: '12px' }">
           <div class="card-title">
             <span>报警统计</span>
@@ -52,18 +52,64 @@
         </el-card>
       </el-col>
 
-      <!-- 更换统计 -->
-      <el-col :xs="24" :sm="12" :lg="8">
+      <!-- 报警排行前五 -->
+      <el-col :xs="24" :sm="12" :lg="7">
         <el-card class="stat-card" shadow="hover" :body-style="{ padding: '12px' }">
-          <div class="card-title">更换统计</div>
-          <div class="change-content">
-            <div class="change-item">
-              <span class="change-label">月更换量</span>
-              <span class="change-value">{{ replaceStats.monthlyReplace }}</span>
+          <div class="card-title">
+            <span>报警排行前五</span>
+            <div class="rank-tabs">
+              <span
+                v-for="tab in rankTabs"
+                :key="tab.value"
+                class="rank-tab"
+                :class="{ active: rankPeriod === tab.value }"
+                @click="switchRankPeriod(tab.value)"
+              >{{ tab.label }}</span>
             </div>
-            <div class="change-item">
-              <span class="change-label">更换辊道</span>
-              <span class="change-value">{{ replaceStats.replaceRollers }}</span>
+          </div>
+          <div class="rank-list" v-if="alarmRankList.length > 0">
+            <div v-for="(item, index) in alarmRankList" :key="item.instance_name" class="rank-item">
+              <span class="rank-badge" :class="'rank-' + (index + 1)">{{ index + 1 }}</span>
+              <span class="rank-name">{{ item.instance_name }}</span>
+              <div class="rank-tags">
+                <el-tag v-if="item.trip_count > 0" size="small" type="danger" class="rank-tag">跳闸{{ item.trip_count }}</el-tag>
+                <el-tag v-if="item.block_count > 0" size="small" type="warning" class="rank-tag">卡阻{{ item.block_count }}</el-tag>
+                <el-tag v-if="item.warn_count > 0" size="small" type="info" class="rank-tag">预警{{ item.warn_count }}</el-tag>
+              </div>
+              <span class="rank-count">{{ item.total_count }}<small>次</small></span>
+            </div>
+          </div>
+          <div v-else class="rank-empty">暂无数据</div>
+        </el-card>
+      </el-col>
+
+      <!-- 更换统计 -->
+      <el-col :xs="24" :sm="12" :lg="6">
+        <el-card class="stat-card" shadow="hover" :body-style="{ padding: '12px 14px' }">
+          <div class="card-title">更换统计</div>
+          <div class="replace-grid">
+            <div class="replace-section">
+              <div class="replace-section-title">辊道</div>
+              <div class="replace-row">
+                <span class="replace-row-label">更换</span>
+                <span class="replace-row-value">{{ replaceStats.channelReplaced }}</span>
+              </div>
+              <div class="replace-row">
+                <span class="replace-row-label">预警/超期</span>
+                <span class="replace-row-value accent">{{ replaceStats.channelSuggest }}</span>
+              </div>
+            </div>
+            <div class="replace-divider"></div>
+            <div class="replace-section">
+              <div class="replace-section-title">电机</div>
+              <div class="replace-row">
+                <span class="replace-row-label">更换</span>
+                <span class="replace-row-value">{{ replaceStats.motorReplaced }}</span>
+              </div>
+              <div class="replace-row">
+                <span class="replace-row-label">预警/超期</span>
+                <span class="replace-row-value accent">{{ replaceStats.motorSuggest }}</span>
+              </div>
             </div>
           </div>
         </el-card>
@@ -86,10 +132,19 @@
       </div>
     </el-card>
 
+    <!-- 三维辊道展示（暂时注释） -->
+    <!-- <el-card class="roller-3d-monitor" shadow="hover" :body-style="{ padding: '16px' }" style="margin-bottom: 16px;">
+      <div class="monitor-header">
+        <span class="monitor-title">层冷辊道三维状态</span>
+      </div>
+      <Roller3D />
+    </el-card> -->
+
     <!-- 辊道电机电流监测 -->
     <el-card class="current-monitor" shadow="hover" :body-style="{ padding: '16px' }">
       <div class="monitor-header">
         <span class="monitor-title">辊道电机电流监测</span>
+        <span style="font-size: 12px; color: #909399;">点击辊道查看历史曲线</span>
       </div>
       <div class="roller-groups" v-loading="loading">
         <div v-for="group in rollerGroups" :key="group.name" class="roller-group">
@@ -100,6 +155,7 @@
               :key="roller.id"
               class="roller-item"
               :class="{ 'has-warning': roller.current > 6.0 }"
+              @click="router.push({ path: '/history', query: { rollerIds: String(roller.id) } })"
             >
               <div class="roller-num">{{ roller.id }}</div>
               <div class="roller-current">{{ roller.current !== null && roller.current !== undefined ? roller.current.toFixed(2) : '-' }}</div>
@@ -108,6 +164,69 @@
         </div>
       </div>
     </el-card>
+
+    <!-- 月度分析报告 -->
+    <el-card class="report-monitor" shadow="hover" :body-style="{ padding: '16px' }" style="margin-top: 16px;">
+      <div class="monitor-header">
+        <span class="monitor-title">月度分析报告</span>
+      </div>
+      <el-table
+        :data="reportList"
+        size="small"
+        v-loading="reportLoading"
+        empty-text="暂无报告"
+        style="width: 100%;"
+      >
+        <el-table-column prop="month" label="月份" width="100" />
+        <el-table-column label="文件大小" width="120">
+          <template #default="{ row }">
+            {{ row.size > 1024 ? Math.round(row.size / 1024) + ' KB' : row.size + ' B' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="生成时间" width="170">
+          <template #default="{ row }">
+            {{ row.createdAt ? new Date(row.createdAt).toLocaleString('zh-CN') : '-' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="操作">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.hasDocx"
+              type="primary"
+              size="small"
+              plain
+              @click="handleDownload(row)"
+            >下载 DOCX</el-button>
+            <el-button
+              v-if="row.hasMd"
+              type="info"
+              size="small"
+              plain
+              @click="handlePreview(row)"
+            >预览</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <!-- 报告预览弹窗 -->
+    <el-dialog
+      v-model="previewVisible"
+      :title="previewTitle"
+      width="80%"
+      top="5vh"
+      :close-on-click-modal="true"
+    >
+      <div v-loading="previewLoading" class="report-preview-content" v-html="previewHtml"></div>
+      <template #footer>
+        <el-button @click="previewVisible = false">关闭</el-button>
+        <el-button
+          v-if="previewCurrentFile"
+          type="primary"
+          @click="handleDownload({ filename: previewCurrentFile })"
+        >下载完整 DOCX</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -119,17 +238,26 @@ import * as echarts from 'echarts'
 import {
   getEquipmentStats,
   getAlarmStats,
+  getAlarmRank,
   getReplaceStats,
   getCurrentData,
   getSpeedData,
+  getReportList,
+  downloadReportUrl,
+  previewReport,
 } from '@/api/dashboard'
-import type { EquipmentStats, AlarmStats, ReplaceStats } from '@/api/dashboard'
+import type { EquipmentStats, AlarmStats, AlarmRankItem, ReplaceStats, ReportFile } from '@/api/dashboard'
+// import Roller3D from '@/components/Roller3D.vue'
 
 const router = useRouter()
 
 const loading = ref(false)
 const alarmChartRef = ref<HTMLDivElement>()
+const ringChannelRef = ref<HTMLDivElement>()
+const ringMotorRef = ref<HTMLDivElement>()
 let alarmChart: echarts.ECharts | null = null
+let ringChannelChart: echarts.ECharts | null = null
+let ringMotorChart: echarts.ECharts | null = null
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 // 设备统计数据
@@ -154,11 +282,44 @@ const alarmStats = ref<AlarmStats>({
 const replaceStats = ref<ReplaceStats>({
   monthlyReplace: 0,
   replaceRollers: 0,
+  channelReplaced: 0,
+  channelSuggest: 140,
+  channelRate: 0,
+  motorReplaced: 0,
+  motorSuggest: 55,
+  motorRate: 0,
 })
+
+// 报警排行数据
+const alarmRankList = ref<AlarmRankItem[]>([])
+const rankPeriod = ref('day')
+const rankTabs = [
+  { label: '当日', value: 'day' },
+  { label: '当周', value: 'week' },
+  { label: '当月', value: 'month' },
+]
+
+const fetchAlarmRank = async () => {
+  try {
+    const res = await getAlarmRank(rankPeriod.value) as any
+    if (res.data) {
+      alarmRankList.value = res.data
+    }
+  } catch (error) {
+    console.error('获取报警排行失败:', error)
+  }
+}
+
+const switchRankPeriod = (period: string) => {
+  rankPeriod.value = period
+  fetchAlarmRank()
+}
 
 // 辊道组数据
 interface RollerItem {
   id: number
+  attr_id: number
+  instance_name: string
   current: number
 }
 
@@ -178,6 +339,127 @@ interface SpeedItem {
 }
 
 const speedData = ref<SpeedItem[]>([])
+
+// 月度报告数据
+const reportList = ref<ReportFile[]>([])
+const reportLoading = ref(false)
+const previewVisible = ref(false)
+const previewLoading = ref(false)
+const previewHtml = ref('')
+const previewTitle = ref('')
+const previewCurrentFile = ref('')
+
+const fetchReportList = async () => {
+  try {
+    reportLoading.value = true
+    const res = await getReportList() as any
+    if (res.data) {
+      reportList.value = res.data
+    }
+  } catch (e) {
+    console.error('获取报告列表失败:', e)
+  } finally {
+    reportLoading.value = false
+  }
+}
+
+const handleDownload = (row: { filename: string }) => {
+  const url = downloadReportUrl(row.filename)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = row.filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+}
+
+const renderMdToHtml = (md: string): string => {
+  let html = md
+    // 转义 HTML
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    // 标题
+    .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+    .replace(/^## (.+)$/gm, '<h2>$1</h2>')
+    .replace(/^# (.+)$/gm, '<h1>$1</h1>')
+    // 粗体和斜体
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    // 分隔线
+    .replace(/^---$/gm, '<hr/>')
+    // 列表项
+    .replace(/^- (.+)$/gm, '<li>$1</li>')
+    // 水平线
+    .replace(/\n{2,}/g, '</p><p>')
+  // 处理表格
+  const lines = html.split('\n')
+  const result: string[] = []
+  let inTable = false
+  let tableRows: string[] = []
+  for (const line of lines) {
+    if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
+      if (!inTable) {
+        inTable = true
+        tableRows = []
+      }
+      tableRows.push(line.trim())
+    } else {
+      if (inTable) {
+        inTable = false
+        result.push(renderTable(tableRows))
+        tableRows = []
+      }
+      result.push(line)
+    }
+  }
+  if (inTable && tableRows.length) {
+    result.push(renderTable(tableRows))
+  }
+  return '<div>' + result.join('\n') + '</div>'
+}
+
+const renderTable = (rows: string[]): string => {
+  if (rows.length < 3) return rows.join('\n')
+  const headers = rows[0].split('|').slice(1, -1).map(c => c.trim())
+  const bodyRows = rows.slice(2)
+  let html = '<table><thead><tr>'
+  for (const h of headers) {
+    html += `<th>${h}</th>`
+  }
+  html += '</tr></thead><tbody>'
+  for (const row of bodyRows) {
+    const cells = row.split('|').slice(1, -1).map(c => c.trim())
+    html += '<tr>'
+    for (const c of cells) {
+      html += `<td>${c}</td>`
+    }
+    html += '</tr>'
+  }
+  html += '</tbody></table>'
+  return html
+}
+
+const handlePreview = async (row: ReportFile) => {
+  const targetFile = row.hasDocx ? row.filename : (row.mdFilename || row.filename)
+  previewTitle.value = `${row.month} 月度报告预览`
+  previewCurrentFile.value = row.hasDocx ? row.filename : ''
+  previewVisible.value = true
+  previewLoading.value = true
+  previewHtml.value = ''
+  try {
+    const res = await previewReport(targetFile) as any
+    if (res.data?.available && res.data.content) {
+      previewHtml.value = renderMdToHtml(res.data.content)
+    } else {
+      previewHtml.value = '<p style="color: #999; text-align: center;">暂无预览内容，请下载 DOCX 查看完整报告</p>'
+    }
+  } catch (e) {
+    previewHtml.value = '<p style="color: #f56c6c;">预览加载失败</p>'
+  } finally {
+    previewLoading.value = false
+  }
+}
 
 // 获取设备统计
 const fetchEquipmentStats = async () => {
@@ -209,6 +491,7 @@ const fetchReplaceStats = async () => {
     const res = await getReplaceStats() as any
     if (res.data) {
       replaceStats.value = res.data
+      updateRingCharts()
     }
   } catch (error) {
     console.error('获取更换统计失败:', error)
@@ -230,13 +513,15 @@ const fetchCurrentData = async (showLoading = true) => {
         }
         groupMap[groupName].push({
           id: item.id,
+          attr_id: item.attr_id,
+          instance_name: item.instance_name,
           current: item.current,
         })
       })
 
-      // 转换为数组并排序（过滤掉转速组，组名以 Z 结尾）
+      // 转换为数组并排序（过滤掉转速组，组名包含 ZS）
       rollerGroups.value = Object.entries(groupMap)
-        .filter(([name]) => !name.endsWith('Z'))
+        .filter(([name]) => !name.includes('ZS'))
         .map(([name, rollers]) => ({
           name,
           rollers: rollers.sort((a, b) => a.id - b.id),
@@ -264,6 +549,41 @@ const fetchSpeedData = async () => {
   } catch (error) {
     console.error('获取转速数据失败:', error)
   }
+}
+
+// 初始化更换环形图
+const initRingCharts = () => {
+  if (ringChannelRef.value) {
+    ringChannelChart = echarts.init(ringChannelRef.value)
+  }
+  if (ringMotorRef.value) {
+    ringMotorChart = echarts.init(ringMotorRef.value)
+  }
+  updateRingCharts()
+}
+
+const updateRingCharts = () => {
+  const makeOption = (rate: number) => ({
+    series: [{
+      type: 'pie',
+      radius: ['60%', '85%'],
+      silent: true,
+      label: {
+        show: true,
+        position: 'center',
+        formatter: `${rate}%`,
+        fontSize: 13,
+        fontWeight: 'bold',
+        color: '#333',
+      },
+      data: [
+        { value: rate, itemStyle: { color: '#91cc75' } },
+        { value: 100 - rate, itemStyle: { color: '#f0f0f0' } },
+      ],
+    }],
+  })
+  ringChannelChart?.setOption(makeOption(replaceStats.value.channelRate))
+  ringMotorChart?.setOption(makeOption(replaceStats.value.motorRate))
 }
 
 // 初始化报警统计图表
@@ -306,16 +626,16 @@ const updateAlarmChart = () => {
     legend: {
       data: ['未处理', '已处理'],
       top: 0,
-      right: 0,
+      left: 0,
       itemWidth: 12,
       itemHeight: 12,
       textStyle: { color: '#666', fontSize: 10 },
     },
     grid: {
-      left: '5%',
-      right: '5%',
+      left: '3%',
+      right: '3%',
       bottom: '5%',
-      top: '18%',
+      top: '22%',
       containLabel: true,
     },
     xAxis: {
@@ -356,16 +676,21 @@ onMounted(async () => {
   await Promise.all([
     fetchEquipmentStats(),
     fetchAlarmStats(),
+    fetchAlarmRank(),
     fetchReplaceStats(),
     fetchCurrentData(),
     fetchSpeedData(),
+    fetchReportList(),
   ])
 
   // 初始化图表
   initAlarmChart()
+  initRingCharts()
 
   window.addEventListener('resize', () => {
     alarmChart?.resize()
+    ringChannelChart?.resize()
+    ringMotorChart?.resize()
   })
 
   // 定时刷新电流数据和转速数据（每 10 秒），不显示 loading
@@ -377,7 +702,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   alarmChart?.dispose()
-  // 清除定时器
+  ringChannelChart?.dispose()
+  ringMotorChart?.dispose()
   if (refreshTimer) {
     clearInterval(refreshTimer)
     refreshTimer = null
@@ -396,6 +722,7 @@ onUnmounted(() => {
 
 .stat-card {
   height: 200px;
+  overflow: hidden;
 }
 
 .card-title {
@@ -456,31 +783,178 @@ onUnmounted(() => {
   height: 130px;
 }
 
-/* 更换统计 */
-.change-content {
+/* 报警排行 */
+.rank-tabs {
   display: flex;
-  justify-content: space-around;
-  align-items: center;
-  height: 100%;
-  padding-top: 8px;
+  gap: 2px;
 }
 
-.change-item {
+.rank-tab {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 3px;
+  cursor: pointer;
+  color: #666;
+  background: #f0f0f0;
+  transition: all 0.2s;
+}
+
+.rank-tab.active {
+  color: #fff;
+  background: #409eff;
+}
+
+.rank-tab:hover:not(.active) {
+  background: #e0e0e0;
+}
+
+.rank-list {
   display: flex;
   flex-direction: column;
+  gap: 6px;
+  height: 155px;
+  overflow-y: auto;
+}
+
+.rank-item {
+  display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: #fafafa;
+  transition: background 0.2s;
 }
 
-.change-label {
+.rank-item:hover {
+  background: #f0f2f5;
+}
+
+.rank-badge {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   font-size: 11px;
+  font-weight: bold;
   color: #999;
+  background: #eee;
+  flex-shrink: 0;
 }
 
-.change-value {
-  font-size: 22px;
-  font-weight: bold;
+.rank-badge.rank-1 {
+  color: #fff;
+  background: #f56c6c;
+}
+
+.rank-badge.rank-2 {
+  color: #fff;
+  background: #e6a23c;
+}
+
+.rank-badge.rank-3 {
+  color: #fff;
+  background: #409eff;
+}
+
+.rank-name {
+  font-size: 13px;
+  font-weight: 500;
   color: #333;
+  min-width: 60px;
+}
+
+.rank-tags {
+  display: flex;
+  gap: 3px;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.rank-tag {
+  font-size: 10px;
+}
+
+.rank-count {
+  font-size: 16px;
+  font-weight: bold;
+  color: #f56c6c;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.rank-count small {
+  font-size: 10px;
+  font-weight: normal;
+  color: #999;
+  margin-left: 1px;
+}
+
+.rank-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 155px;
+  color: #c0c4cc;
+  font-size: 13px;
+}
+
+/* 更换统计 */
+.replace-grid {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  height: 110px;
+}
+
+.replace-section {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 4px 8px;
+}
+
+.replace-section-title {
+  font-size: 12px;
+  font-weight: bold;
+  color: #606266;
+  padding-bottom: 6px;
+  border-bottom: 2px solid #409eff;
+  margin-bottom: 2px;
+}
+
+.replace-divider {
+  width: 1px;
+  background: #ebeef5;
+  margin: 8px 0;
+}
+
+.replace-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.replace-row-label {
+  font-size: 11px;
+  color: #909399;
+  white-space: nowrap;
+}
+
+.replace-row-value {
+  font-size: 20px;
+  font-weight: bold;
+  color: #303133;
+  line-height: 1.2;
+}
+
+.replace-row-value.accent {
+  color: #e6a23c;
 }
 
 /* 辊道电机电流监测 */
@@ -551,6 +1025,8 @@ onUnmounted(() => {
 .roller-item:hover {
   border-color: #409eff;
   box-shadow: 0 2px 8px rgba(64, 158, 255, 0.2);
+  cursor: pointer;
+  transform: translateY(-1px);
 }
 
 .roller-item.has-warning {
@@ -615,5 +1091,83 @@ onUnmounted(() => {
   font-size: 11px;
   color: #999;
   margin-top: 2px;
+}
+
+/* 月度报告 */
+.report-monitor {
+  margin-top: 16px;
+}
+
+.report-preview-content {
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: 0 8px;
+  font-size: 13px;
+  line-height: 1.8;
+  color: #333;
+}
+
+.report-preview-content :deep(h1) {
+  font-size: 20px;
+  text-align: center;
+  border-bottom: 2px solid #409eff;
+  padding-bottom: 8px;
+  margin: 16px 0;
+}
+
+.report-preview-content :deep(h2) {
+  font-size: 16px;
+  color: #409eff;
+  border-left: 4px solid #409eff;
+  padding-left: 10px;
+  margin: 20px 0 10px;
+}
+
+.report-preview-content :deep(h3) {
+  font-size: 14px;
+  margin: 14px 0 8px;
+}
+
+.report-preview-content :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: 12px;
+}
+
+.report-preview-content :deep(table th) {
+  background: #f5f7fa;
+  padding: 6px 10px;
+  border: 1px solid #ebeef5;
+  font-weight: bold;
+  text-align: left;
+}
+
+.report-preview-content :deep(table td) {
+  padding: 5px 10px;
+  border: 1px solid #ebeef5;
+}
+
+.report-preview-content :deep(table tr:nth-child(even)) {
+  background: #fafafa;
+}
+
+.report-preview-content :deep(hr) {
+  border: none;
+  border-top: 1px solid #ebeef5;
+  margin: 16px 0;
+}
+
+.report-preview-content :deep(li) {
+  margin-left: 20px;
+  margin-bottom: 4px;
+}
+
+.report-preview-content :deep(strong) {
+  color: #303133;
+}
+
+.report-preview-content :deep(em) {
+  color: #909399;
 }
 </style>
