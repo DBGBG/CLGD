@@ -1,0 +1,66 @@
+#!/bin/bash
+# ESP 层冷辊道监控系统 - 构建脚本
+# 构建前端和后端
+
+set -e
+
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
+log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
+
+echo ""
+echo "============================================"
+echo "  ESP 系统 - 构建 (build)"
+echo "============================================"
+echo ""
+
+# 构建后端
+echo ""
+log_info "构建后端 (Spring Boot)..."
+if [ -d "backend" ]; then
+    cd backend
+    mvn clean package -DskipTests
+    cd ..
+    if [ ! -f "backend/target/esp-layer-cooling-1.0.0.jar" ]; then
+        log_error "后端构建失败，JAR 包未生成"
+        exit 1
+    fi
+    log_info "后端构建完成"
+else
+    log_error "backend 目录不存在"
+    exit 1
+fi
+
+# 构建前端
+echo ""
+log_info "构建前端 (Vue + Vite)..."
+if [ -d "frontend" ]; then
+    cd frontend
+    npm run build
+    cd ..
+    if [ ! -d "frontend/dist" ]; then
+        log_error "前端构建失败，dist 目录未生成"
+        exit 1
+    fi
+    log_info "前端构建完成"
+else
+    log_error "frontend 目录不存在"
+    exit 1
+fi
+
+echo ""
+echo "============================================"
+echo "  构建完成"
+echo "============================================"
+echo ""
+echo "产物:"
+echo "  backend/target/esp-layer-cooling-1.0.0.jar"
+echo "  frontend/dist/"
+echo ""
+echo "下一步:"
+echo "  ./run    # 运行项目"
+echo "  ./reset  # 清理构建产物"
+echo ""

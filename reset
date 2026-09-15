@@ -1,0 +1,24 @@
+#!/bin/bash
+# ESP 层冷辊道监控系统 - 重置脚本
+set -e
+
+echo "============================================"
+echo "  ESP 系统 - 重置 (reset)"
+echo "============================================"
+echo ""
+
+echo "清理后端构建产物..."
+cd backend
+mvn clean
+cd ..
+
+echo ""
+echo "清理前端构建产物..."
+rm -rf frontend/dist
+rm -rf frontend/node_modules
+
+echo ""
+echo "============================================"
+echo "  重置完成"
+echo "============================================"
+echo ""

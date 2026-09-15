@@ -19,20 +19,28 @@
 | ECharts | 5.5.x | 数据可视化 |
 | Axios | 1.7.x | HTTP 请求 |
 
-### 后端
+### 后端（生产环境）
 
 | 技术 | 版本 | 用途 |
 |------|------|------|
-| Java | 8+/11+ | 后端服务语言 |
-| Spring Boot | 2.x/3.x | 后端框架 |
+| Node.js | 18+ | 运行时 |
+| Express | 5.2.x | Web 框架 |
+| mysql2 | — | MySQL 连接池 |
 | MySQL | 8.x | 数据存储 |
+
+### 后端（备用）
+
+| 技术 | 版本 | 用途 |
+|------|------|------|
+| Java | 1.8 | 备用后端语言 |
+| Spring Boot | 2.7.18 | 备用后端框架 |
 
 ### 开发辅助
 
 | 技术 | 版本 | 用途 |
 |------|------|------|
-| Node.js | 18+ | 前端开发环境 |
-| Express | 5.2.x | 开发环境模拟后端 |
+| ESLint | — | 代码检查 |
+| Prettier | — | 代码格式化 |
 
 ## 项目结构
 
@@ -150,11 +158,11 @@ VITE_APP_API_URL=/api
 | message | string | 提示信息 |
 | data | object/array | 业务数据 |
 
-## 数据来源
+### 数据来源
 
-- **CSV 文件**: `meter_ledger.csv` - 辊道台账数据（开发环境模拟用）
-- **Java 后端**: 提供实时电流数据、统计数据等
-- **开发模拟**: `server.mjs` - Node.js 服务，模拟 Java 后端接口
+- **CSV 文件**: `meter_ledger.csv` - 辊道台账数据
+- **Node.js 后端**: 提供实时电流数据、统计数据、报警数据等（生产环境运行 `deploy/backend/server.mjs`）
+- **开发模拟**: `server.mjs` - Node.js 开发模拟服务（可选）
 
 ## 构建与部署
 

@@ -1,0 +1,58 @@
+#!/bin/bash
+# ESP 层冷辊道监控系统 - 环境设置脚本
+# 安装项目所需依赖
+
+set -e
+
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
+log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
+
+echo ""
+echo "============================================"
+echo "  ESP 系统 - 环境设置 (setup)"
+echo "============================================"
+echo ""
+
+# 前端依赖
+echo ""
+log_info "安装前端依赖..."
+if [ -d "frontend" ]; then
+    cd frontend
+    if [ -f "package-lock.json" ]; then
+        npm ci
+    else
+        npm install
+    fi
+    cd ..
+    log_info "前端依赖安装完成"
+else
+    log_error "frontend 目录不存在"
+    exit 1
+fi
+
+# 后端依赖 (通过 Maven)
+echo ""
+log_info "安装后端依赖..."
+if [ -d "backend" ]; then
+    cd backend
+    mvn dependency:resolve -DskipTests
+    cd ..
+    log_info "后端依赖安装完成"
+else
+    log_error "backend 目录不存在"
+    exit 1
+fi
+
+echo ""
+echo "============================================"
+echo "  设置完成"
+echo "============================================"
+echo ""
+echo "下一步:"
+echo "  ./build  # 构建项目"
+echo "  ./run    # 运行项目"
+echo ""

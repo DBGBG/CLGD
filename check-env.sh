@@ -110,6 +110,7 @@ DEPLOY_FILES=(
     "deploy/scripts/backup.sh"
     "deploy/scripts/rollback.sh"
     "deploy/DEPLOY.md"
+    "deploy/RUNBOOK.md"
 )
 
 for file in "${DEPLOY_FILES[@]}"; do

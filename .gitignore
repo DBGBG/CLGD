@@ -49,3 +49,20 @@ deploy/offline/node/
 deploy/esp-offline-deploy.zip
 deploy/esp-offline-deploy.tar.gz
 backend/target/
+
+# runtime cache & generated data
+roller_baselines.json
+roller_motor_cache.json
+roller_motor_status.csv
+deploy/backend/roller_status_cache.json
+
+# offline pip packages (binary .whl)
+offline-pip/
+*.whl
+
+# IDE / tool specific
+.qoder/
+
+# generated reports (docx/md)
+reports/
+MEMORY_EXPORT.md

@@ -1,8 +1,10 @@
 # 层冷辊道监控系统 API 接口规格说明
 
-> **后端**: Java (Spring Boot)
+> **后端**: Node.js (Express) / Java (Spring Boot, 备用)
 > **服务地址**: `http://localhost:8080`
 > **前端代理路径**: `/api`
+>
+> **说明**：生产环境当前运行 Node.js 后端（`deploy/backend/server.mjs`），完整 API 列表见根目录 `SPEC.md` 第 7 节。
 
 ---
 
@@ -226,6 +228,8 @@ Authorization: Bearer <token>
 |------|------|------|
 | monthlyReplace | number | 月更换量 |
 | replaceRollers | number | 更换辊道数 |
+
+> **完整接口列表**：根目录 `SPEC.md` 第 7.2 节包含全部 13 个接口的完整说明，包括 `/api/current/:group`、 `/api/speed`、 `/api/alarms`（含确认/删除）、 `/api/history`（含批量查询）等。
 
 ---
 
