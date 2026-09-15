@@ -44,9 +44,15 @@
         <el-card class="stat-card" shadow="hover" :body-style="{ padding: '12px' }">
           <div class="card-title">
             <span>报警统计</span>
-            <el-link type="primary" :underline="'never'" class="detail-link" @click="router.push('/alarm')">
-              报警详情 <el-icon><ArrowRight /></el-icon>
-            </el-link>
+            <div class="rank-tabs">
+              <span
+                v-for="tab in rankTabs"
+                :key="'stat-' + tab.value"
+                class="rank-tab"
+                :class="{ active: alarmStatPeriod === tab.value }"
+                @click="switchAlarmStatPeriod(tab.value)"
+              >{{ tab.label }}</span>
+            </div>
           </div>
           <div class="alarm-chart" ref="alarmChartRef"></div>
         </el-card>
@@ -233,7 +239,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ArrowRight } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import {
   getEquipmentStats,
@@ -277,6 +282,7 @@ const alarmStats = ref<AlarmStats>({
   processed: 0,
   ignored: 0,
 })
+const alarmStatPeriod = ref('month')
 
 // 更换统计数据
 const replaceStats = ref<ReplaceStats>({
@@ -476,13 +482,19 @@ const fetchEquipmentStats = async () => {
 // 获取报警统计
 const fetchAlarmStats = async () => {
   try {
-    const res = await getAlarmStats() as any
+    const res = await getAlarmStats(alarmStatPeriod.value) as any
     if (res.data) {
       alarmStats.value = res.data
+      updateAlarmChart()
     }
   } catch (error) {
     console.error('获取报警统计失败:', error)
   }
+}
+
+const switchAlarmStatPeriod = (period: string) => {
+  alarmStatPeriod.value = period
+  fetchAlarmStats()
 }
 
 // 获取更换统计

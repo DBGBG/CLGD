@@ -70,6 +70,15 @@ server {
         index index.html;
         try_files \$uri \$uri/ /index.html;
     }
+    location = /index.html {
+        add_header Cache-Control "no-cache, no-store, must-revalidate";
+        add_header Pragma "no-cache";
+        add_header Expires "0";
+    }
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
     location /api/ {
         proxy_pass http://localhost:8080/api/;
     }

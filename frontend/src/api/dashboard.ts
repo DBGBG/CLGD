@@ -95,10 +95,10 @@ export function getEquipmentStats(): Promise<ApiResponse<EquipmentStats>> {
 
 /**
  * 获取报警统计
- * @returns 报警统计数据
+ * @param period 时间范围: 'day' | 'week' | 'month'
  */
-export function getAlarmStats(): Promise<ApiResponse<AlarmStats>> {
-  return request.get('/stats/alarm')
+export function getAlarmStats(period: string = 'month'): Promise<ApiResponse<AlarmStats>> {
+  return request.get('/stats/alarm', { params: { period } })
 }
 
 /**

@@ -35,7 +35,7 @@ describe('request response interceptor', () => {
   })
 
   it('should handle network request failure', () => {
-    const error = { request: {} }
+    const error: { request: Record<string, unknown>; response?: unknown } = { request: {} }
     expect(error.response).toBeUndefined()
     expect(error.request).toBeDefined()
   })

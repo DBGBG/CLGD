@@ -238,13 +238,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, onMounted } from 'vue'
 import { Download } from '@element-plus/icons-vue'
 import { getRollerStatusOverview, getRollerStatusHistory } from '@/api/dashboard'
 import type {
   RollerStatusRow,
   RollerStatusMeta,
-  RollerStatusOverview,
   RollerHistoryRecord,
 } from '@/api/dashboard'
 

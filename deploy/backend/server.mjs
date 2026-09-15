@@ -377,21 +377,29 @@ app.get('/api/stats/equipment', async (req, res) => {
 // API: 获取报警统计
 app.get('/api/stats/alarm', async (req, res) => {
   try {
+    const { period = 'month' } = req.query
+    let timeSql
+    if (period === 'day') {
+      timeSql = 'CURDATE()'
+    } else if (period === 'week') {
+      timeSql = 'DATE_SUB(NOW(), INTERVAL 7 DAY)'
+    } else {
+      // month = 自然月（当月1号至今）
+      timeSql = "DATE_FORMAT(NOW(), '%Y-%m-01 00:00:00')"
+    }
+
     const connection = await pool.getConnection()
     try {
-      // 查询最近30天内的报警统计（按类型和状态分类）
       const alertTypes = ['跳闸报警', '严重跳闸报警', '卡阻报警']
       const result = {}
       
       for (const type of alertTypes) {
-        // 未处理（unconfirmed）
         const [pendingRows] = await connection.execute(
-          `SELECT COUNT(*) as count FROM roller_alerts WHERE alert_type = ? AND status = 'unconfirmed' AND alert_time >= DATE_SUB(NOW(), INTERVAL 30 DAY)`,
+          `SELECT COUNT(*) as count FROM roller_alerts WHERE alert_type = ? AND status = 'unconfirmed' AND alert_time >= ${timeSql}`,
           [type]
         )
-        // 已处理（confirmed）
         const [processedRows] = await connection.execute(
-          `SELECT COUNT(*) as count FROM roller_alerts WHERE alert_type = ? AND status = 'confirmed' AND alert_time >= DATE_SUB(NOW(), INTERVAL 30 DAY)`,
+          `SELECT COUNT(*) as count FROM roller_alerts WHERE alert_type = ? AND status = 'confirmed' AND alert_time >= ${timeSql}`,
           [type]
         )
         result[type] = {
@@ -404,14 +412,12 @@ app.get('/api/stats/alarm', async (req, res) => {
         code: 0,
         message: 'success',
         data: {
-          // 兼容旧格式
           total: result['跳闸报警'].pending + result['跳闸报警'].processed +
                  result['严重跳闸报警'].pending + result['严重跳闸报警'].processed +
                  result['卡阻报警'].pending + result['卡阻报警'].processed,
           pending: result['跳闸报警'].pending + result['严重跳闸报警'].pending + result['卡阻报警'].pending,
           processed: result['跳闸报警'].processed + result['严重跳闸报警'].processed + result['卡阻报警'].processed,
           ignored: 0,
-          // 新格式：按类型分类
           byType: result,
         },
       })
@@ -428,9 +434,15 @@ app.get('/api/stats/alarm', async (req, res) => {
 app.get('/api/stats/alarm-rank', async (req, res) => {
   try {
     const { period = 'day' } = req.query
-    let intervalSql = 'DATE_SUB(NOW(), INTERVAL 1 DAY)'
-    if (period === 'week') intervalSql = 'DATE_SUB(NOW(), INTERVAL 7 DAY)'
-    else if (period === 'month') intervalSql = 'DATE_SUB(NOW(), INTERVAL 30 DAY)'
+    let intervalSql
+    if (period === 'day') {
+      intervalSql = 'CURDATE()'
+    } else if (period === 'week') {
+      intervalSql = 'DATE_SUB(NOW(), INTERVAL 7 DAY)'
+    } else {
+      // month = 自然月（当月1号至今）
+      intervalSql = "DATE_FORMAT(NOW(), '%Y-%m-01 00:00:00')"
+    }
 
     const connection = await pool.getConnection()
     try {

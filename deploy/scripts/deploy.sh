@@ -143,6 +143,8 @@ deploy_frontend() {
     log_info "部署前端文件..."
     
     if [ -d "$SOURCE_FRONTEND" ]; then
+        # 先清理旧文件，避免残留旧 hash 资源导致 404
+        rm -rf "${FRONTEND_DIR:?}"/*
         cp -r "$SOURCE_FRONTEND"/* "${FRONTEND_DIR}/"
         log_info "前端文件已复制"
     else
