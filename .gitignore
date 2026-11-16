@@ -56,6 +56,14 @@ roller_motor_cache.json
 roller_motor_status.csv
 deploy/backend/roller_status_cache.json
 
+# SSL 特征库大文件（~936MB，超 GitHub 限制，由 ssl_pretrain.py 生成）
+ssl_feature_bank.npy
+
+# 本地运行时 / IDE 配置
+_pylibs/
+.arts/
+.codeartsdoer/
+
 # offline pip packages (binary .whl)
 offline-pip/
 *.whl

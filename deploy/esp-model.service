@@ -1,0 +1,22 @@
+[Unit]
+Description=ESP Roller Anomaly Detection Engine v6
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/esp-roller-monitor
+ExecStart=/usr/bin/python3 /opt/esp-roller-monitor/comprehensive_detection_v6.py
+# 数据库凭据从环境文件读取（chmod 600），不在代码/单元中硬编码密码
+EnvironmentFile=-/etc/esp-model.env
+Restart=always
+RestartSec=10
+# v6 支持 SIGTERM 优雅退出（保存基准值后退出），给足 30s
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=esp-model
+
+[Install]
+WantedBy=multi-user.target

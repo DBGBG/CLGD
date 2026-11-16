@@ -81,7 +81,7 @@ CONFIG = {
     'db_dedup_minutes': 5,
     # 检测周期
     'interval_seconds': 300,
-    'window_minutes': 5,
+    'window_minutes': 10,  # 10分钟窗口 + 5分钟去重 = 5分钟重叠，避免边界漏检
 }
 
 # 配置日志
@@ -1061,7 +1061,7 @@ def run_detection(db_connector=None):
                         skipped += 1
                         continue
 
-                    alert_time = datetime.datetime.now()
+                    alert_time = alert['start_time']
                     if '跳闸' in alert['alert_type']:
                         desc = f"{instance_name} 检测到{alert['alert_type']}，电流小于{CONFIG['zero_threshold']}A，持续 {alert['duration']:.1f} 秒"
                     elif '趋势' in alert['alert_type'] or '升高' in alert['alert_type']:
