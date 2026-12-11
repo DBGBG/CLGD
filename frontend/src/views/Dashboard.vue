@@ -1,5 +1,14 @@
 <template>
   <div class="dashboard">
+    <!-- 产线切换 -->
+    <div class="line-switch-bar">
+      <span class="line-switch-label">产线</span>
+      <el-radio-group v-model="currentLine" size="default" @change="handleLineChange">
+        <el-radio-button v-for="line in lineOptions" :key="line" :value="line">{{ line }}</el-radio-button>
+      </el-radio-group>
+      <span v-if="currentLine !== '1#ESP' && currentLine !== '2150'" class="line-switch-tip">{{ currentLine }} 产线点位待接入，电流显示为 - 属正常</span>
+    </div>
+
     <!-- 顶部统计卡片 -->
     <el-row :gutter="12" class="stat-row">
       <!-- 设备统计 -->
@@ -154,16 +163,17 @@
       </div>
       <div class="roller-groups" v-loading="loading">
         <div v-for="group in rollerGroups" :key="group.name" class="roller-group">
-          <div class="group-badge">{{ group.name }}</div>
+          <div class="group-badge">{{ groupLabel(group.name) }}</div>
           <div class="roller-grid">
             <div
               v-for="roller in group.rollers"
               :key="roller.id"
               class="roller-item"
-              :class="{ 'has-warning': roller.current > 6.0 }"
-              @click="router.push({ path: '/history', query: { rollerIds: String(roller.id) } })"
+              :class="{ 'has-warning': roller.current > (roller.high_threshold || 6.0), 'is-offline': !roller.attr_id }"
+              :title="roller.attr_id ? (roller.desc || roller.instance_name) : `${roller.instance_name}（点位待接入）`"
+              @click="roller.attr_id && router.push({ path: '/history', query: { rollerIds: String(roller.id) } })"
             >
-              <div class="roller-num">{{ roller.id }}</div>
+              <div class="roller-num">{{ roller.seq ?? roller.id }}</div>
               <div class="roller-current">{{ roller.current !== null && roller.current !== undefined ? roller.current.toFixed(2) : '-' }}</div>
             </div>
           </div>
@@ -251,10 +261,27 @@ import {
   downloadReportUrl,
   previewReport,
 } from '@/api/dashboard'
-import type { EquipmentStats, AlarmStats, AlarmRankItem, ReplaceStats, ReportFile } from '@/api/dashboard'
+import type { EquipmentStats, AlarmStats, AlarmRankItem, ReplaceStats, ReportFile, LineType } from '@/api/dashboard'
 // import Roller3D from '@/components/Roller3D.vue'
 
 const router = useRouter()
+
+// 产线选择（持久化到 localStorage，默认 1#ESP；旧值 ESP 兼容迁移）
+const LINE_STORAGE_KEY = 'dashboard-line'
+const lineOptions: LineType[] = ['1#ESP', '2#ESP', '3#ESP', '4#ESP', '5#ESP', '2150']
+const storedLine = localStorage.getItem(LINE_STORAGE_KEY)
+const initialLine: LineType = storedLine === 'ESP' ? '1#ESP'
+  : (lineOptions.includes(storedLine as LineType) ? (storedLine as LineType) : '1#ESP')
+const currentLine = ref<LineType>(initialLine)
+
+const handleLineChange = (line: string | number | boolean | undefined) => {
+  const value: LineType = lineOptions.includes(line as LineType) ? (line as LineType) : '1#ESP'
+  localStorage.setItem(LINE_STORAGE_KEY, value)
+  fetchEquipmentStats()
+  fetchCurrentData()
+  fetchSpeedData()
+  fetchReplaceStats()
+}
 
 const loading = ref(false)
 const alarmChartRef = ref<HTMLDivElement>()
@@ -307,7 +334,7 @@ const rankTabs = [
 
 const fetchAlarmRank = async () => {
   try {
-    const res = await getAlarmRank(rankPeriod.value) as any
+    const res = await getAlarmRank(rankPeriod.value, currentLine.value === '2150' ? '2150' : undefined) as any
     if (res.data) {
       alarmRankList.value = res.data
     }
@@ -324,9 +351,12 @@ const switchRankPeriod = (period: string) => {
 // 辊道组数据
 interface RollerItem {
   id: number
+  seq?: number
+  desc?: string
   attr_id: number
   instance_name: string
   current: number
+  high_threshold?: number | null
 }
 
 interface RollerGroup {
@@ -335,6 +365,12 @@ interface RollerGroup {
 }
 
 const rollerGroups = ref<RollerGroup[]>([])
+
+// 组徽章显示名：2150JQ{n} → n#卷取机，其余沿用组名
+const groupLabel = (name: string) => {
+  const m = /^2150JQ(\d+)$/.exec(name)
+  return m ? `${m[1]}#卷取机` : name
+}
 
 // 转速数据
 interface SpeedItem {
@@ -470,7 +506,7 @@ const handlePreview = async (row: ReportFile) => {
 // 获取设备统计
 const fetchEquipmentStats = async () => {
   try {
-    const res = await getEquipmentStats() as any
+    const res = await getEquipmentStats(currentLine.value) as any
     if (res.data) {
       equipStats.value = res.data
     }
@@ -482,7 +518,7 @@ const fetchEquipmentStats = async () => {
 // 获取报警统计
 const fetchAlarmStats = async () => {
   try {
-    const res = await getAlarmStats(alarmStatPeriod.value) as any
+    const res = await getAlarmStats(alarmStatPeriod.value, currentLine.value === '2150' ? '2150' : undefined) as any
     if (res.data) {
       alarmStats.value = res.data
       updateAlarmChart()
@@ -497,10 +533,10 @@ const switchAlarmStatPeriod = (period: string) => {
   fetchAlarmStats()
 }
 
-// 获取更换统计
+// 获取更换统计（产线名与 EHM 一致，直接透传）
 const fetchReplaceStats = async () => {
   try {
-    const res = await getReplaceStats() as any
+    const res = await getReplaceStats(currentLine.value) as any
     if (res.data) {
       replaceStats.value = res.data
       updateRingCharts()
@@ -514,7 +550,7 @@ const fetchReplaceStats = async () => {
 const fetchCurrentData = async (showLoading = true) => {
   try {
     if (showLoading) loading.value = true
-    const res = await getCurrentData() as any
+    const res = await getCurrentData(currentLine.value) as any
     if (res.data) {
       // 按 group 分组
       const groupMap: Record<string, RollerItem[]> = {}
@@ -525,9 +561,12 @@ const fetchCurrentData = async (showLoading = true) => {
         }
         groupMap[groupName].push({
           id: item.id,
+          seq: item.seq,
+          desc: item.desc,
           attr_id: item.attr_id,
           instance_name: item.instance_name,
           current: item.current,
+          high_threshold: item.high_threshold,
         })
       })
 
@@ -536,7 +575,7 @@ const fetchCurrentData = async (showLoading = true) => {
         .filter(([name]) => !name.includes('ZS'))
         .map(([name, rollers]) => ({
           name,
-          rollers: rollers.sort((a, b) => a.id - b.id),
+          rollers: rollers.sort((a, b) => (a.seq ?? a.id) - (b.seq ?? b.id)),
         }))
     }
   } catch (error) {
@@ -549,7 +588,7 @@ const fetchCurrentData = async (showLoading = true) => {
 // 获取转速数据
 const fetchSpeedData = async () => {
   try {
-    const res = await getSpeedData() as any
+    const res = await getSpeedData(currentLine.value) as any
     if (res.data) {
       speedData.value = Object.values(res.data).map((item: any) => ({
         group: item.group,
@@ -726,6 +765,25 @@ onUnmounted(() => {
 <style scoped>
 .dashboard {
   padding: 0;
+}
+
+/* 产线切换 */
+.line-switch-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.line-switch-label {
+  font-size: 14px;
+  font-weight: bold;
+  color: #333;
+}
+
+.line-switch-tip {
+  font-size: 12px;
+  color: #e6a23c;
 }
 
 .stat-row {
@@ -1002,10 +1060,12 @@ onUnmounted(() => {
 }
 
 .group-badge {
-  width: 36px;
+  min-width: 36px;
   height: 36px;
+  padding: 0 8px;
+  box-sizing: border-box;
   background: linear-gradient(135deg, #67c23a, #85ce61);
-  border-radius: 50%;
+  border-radius: 18px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1014,6 +1074,7 @@ onUnmounted(() => {
   font-size: 12px;
   flex-shrink: 0;
   margin-top: 2px;
+  white-space: nowrap;
 }
 
 .roller-grid {
@@ -1044,6 +1105,18 @@ onUnmounted(() => {
 .roller-item.has-warning {
   border-color: #f56c6c;
   background: #fef0f0;
+}
+
+.roller-item.is-offline {
+  background: #f5f7fa;
+  border-style: dashed;
+  cursor: not-allowed;
+}
+
+.roller-item.is-offline:hover {
+  border-color: #dcdfe6;
+  box-shadow: none;
+  transform: none;
 }
 
 .roller-num {

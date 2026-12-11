@@ -18,15 +18,64 @@ import json
 import requests
 import pymysql
 import numpy as np
+import math
+import random
 import time
-import gc
+import io
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+try:
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib import font_manager as _font_manager
+    from matplotlib.ticker import MaxNLocator
+    HAS_MATPLOTLIB = True
+except ImportError:
+    HAS_MATPLOTLIB = False
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fonts')
+CHART_CJK = False
+
+
+def _setup_chart_font():
+    """注册中文字体（随脚本分发的 Noto Sans SC 或系统字体）。
+    找不到中文字体时图表自动改用英文标签，避免渲染成方框。"""
+    global CHART_CJK
+    if not HAS_MATPLOTLIB:
+        return
+    candidates = []
+    if os.path.isdir(FONT_DIR):
+        candidates += [os.path.join(FONT_DIR, n) for n in sorted(os.listdir(FONT_DIR))
+                       if n.lower().endswith(('.ttf', '.ttc', '.otf'))]
+    candidates += ['/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+                   '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc']
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        try:
+            _font_manager.fontManager.addfont(path)
+            name = _font_manager.FontProperties(fname=path).get_name()
+        except Exception:
+            continue
+        plt.rcParams['font.sans-serif'] = [name]
+        plt.rcParams['axes.unicode_minus'] = False
+        CHART_CJK = True
+        print(f"  图表字体: {name} ({os.path.basename(path)})")
+        return
+    print("  ⚠ 未找到中文字体，图表标签改用英文")
+
+
+if HAS_MATPLOTLIB:
+    _setup_chart_font()
 
 DB_CONFIG = {
     'host': '10.51.190.70', 'port': 3306,
     'user': 'test', 'password': '1234',
     'database': 'laminar_rt_db', 'charset': 'utf8mb4',
+    'connect_timeout': 10, 'read_timeout': 30,
 }
 OLLAMA_URL = 'http://127.0.0.1:11434/api/generate'
 OLLAMA_MODEL = 'qwen3.5:4b'
@@ -36,13 +85,76 @@ GROUP_SIZES = {'G1': 48, 'G2': 46, 'G3': 46}
 QUERY_API = 'https://iip.rizhaosteel.com/di-api/dacoo-api/openApi/exDataManage/queryByAttrIds?appKey=240622160158015900001'
 
 import csv as _csv
-_ATTR_MAP = {}
-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'meter_ledger.csv'), 'r', encoding='utf-8') as _f:
-    for _row in _csv.DictReader(_f):
-        _name = _row.get('instance_name', '')
-        _aid = _row.get('attr_id', '')
-        if _name and _aid:
-            _ATTR_MAP[_name] = int(_aid)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+EXCEED_K = 3.0          # 越限判定：current > baseline + 3σ
+LINE_NAME = '1#ESP'     # 本报告只统计 1#ESP；2150 是独立产线
+
+
+def _load_ledger(path=None):
+    """加载 1#ESP 辊道台账（已剔除 ZS 转速点）。
+    发现 2150 或其他产线的点位时直接报错退出，避免两条产线的数据混在一起。"""
+    path = path or os.path.join(BASE_DIR, 'meter_ledger.csv')
+    esp = {}
+    foreign = []
+    with open(path, encoding='utf-8') as f:
+        for row in _csv.DictReader(f):
+            name = (row.get('instance_name') or '').strip()
+            aid = (row.get('attr_id') or '').strip()
+            gdmc = (row.get('GDMC') or '').strip()
+            if not name or not aid:
+                continue
+            if gdmc.upper() == 'ZS':      # 转速点位，不属于辊道电流监测范围
+                continue
+            if gdmc.upper().startswith('1ESP'):
+                esp[name] = int(aid)
+            else:
+                foreign.append('%s(%s)' % (name, gdmc or '?'))
+    if foreign:
+        raise SystemExit(
+            '台账 %s 含非 1#ESP 点位 %d 个（示例：%s）。\n'
+            '本报告只处理 1#ESP；2150 产线使用独立台账 detection_2150/meter_ledger_2150.csv '
+            '和独立检测模型，不得混入。请上传 145 行的 1#ESP 台账后重试。'
+            % (os.path.basename(path), len(foreign), '、'.join(foreign[:5])))
+    if not esp:
+        raise SystemExit('台账 %s 中没有 1#ESP 辊道点位，请检查文件内容。'
+                         % os.path.basename(path))
+    return esp
+
+
+_ATTR_MAP = _load_ledger()
+
+
+def _load_baselines():
+    """加载检测引擎维护的个体化基准值（baseline/std），用于越限率与偏离度计算。"""
+    path = os.path.join(BASE_DIR, 'roller_baselines.json')
+    if not os.path.exists(path):
+        print('  ⚠ 未找到 roller_baselines.json，越限率与基线偏离度不可用')
+        return {}
+    try:
+        with open(path, encoding='utf-8') as f:
+            raw = json.load(f)
+    except Exception as exc:
+        print(f'  ⚠ 基准值读取失败: {exc}')
+        return {}
+    out = {}
+    for name, item in raw.items():
+        try:
+            base = float(item.get('baseline'))
+            std = float(item.get('std') or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if base > 0:
+            out[name] = {
+                'baseline': base,
+                'std': std,
+                'total_samples': item.get('total_samples', 0),
+                'last_update': item.get('last_update', ''),
+                'is_cold_start': bool(item.get('is_cold_start')),
+            }
+    return out
+
+
+BASELINES = _load_baselines()
 
 
 def get_month_range(year, month):
@@ -71,6 +183,9 @@ def roller_number(name):
 
 # ==================== 数据库查询 ====================
 def query_monthly_data(start, end):
+    """查询指定月份的报警数据。
+    按 LcRt 前缀限定，只取 1#ESP 辊道；2150 产线的点位名称为 R2150*，
+    即使误写入 roller_alerts 也不会进入本报告。"""
     conn = pymysql.connect(**DB_CONFIG)
     cursor = conn.cursor(pymysql.cursors.DictCursor)
     fmt = '%Y-%m-%d %H:%M:%S'
@@ -79,14 +194,15 @@ def query_monthly_data(start, end):
         cursor.execute(
             "SELECT id, instance_name, alert_type, alert_time, start_time, end_time, "
             "duration, description, status FROM roller_alerts "
-            "WHERE start_time >= %s AND start_time < %s AND duration >= 3 ORDER BY start_time", (s, e))
+            "WHERE start_time >= %s AND start_time < %s AND duration >= 3 "
+            "AND instance_name LIKE 'LcRt%%' ORDER BY start_time", (s, e))
         alerts = cursor.fetchall()
 
         cursor.execute(
             "SELECT alert_type, COUNT(*) as cnt, AVG(duration) as avg_dur, "
             "MAX(duration) as max_dur, SUM(duration) as total_dur "
             "FROM roller_alerts WHERE start_time >= %s AND start_time < %s AND duration >= 3 "
-            "GROUP BY alert_type ORDER BY cnt DESC", (s, e))
+            "AND instance_name LIKE 'LcRt%%' GROUP BY alert_type ORDER BY cnt DESC", (s, e))
         type_stats = cursor.fetchall()
 
         cursor.execute(
@@ -96,22 +212,25 @@ def query_monthly_data(start, end):
             "SUM(CASE WHEN alert_type LIKE '%%趋势%%' OR alert_type LIKE '%%预警%%' THEN 1 ELSE 0 END) as trend_cnt, "
             "AVG(duration) as avg_dur, MAX(duration) as max_dur "
             "FROM roller_alerts WHERE start_time >= %s AND start_time < %s AND duration >= 3 "
-            "GROUP BY instance_name ORDER BY cnt DESC", (s, e))
+            "AND instance_name LIKE 'LcRt%%' GROUP BY instance_name ORDER BY cnt DESC", (s, e))
         device_stats = cursor.fetchall()
 
         cursor.execute(
             "SELECT DATE(start_time) as day, COUNT(*) as cnt FROM roller_alerts "
-            "WHERE start_time >= %s AND start_time < %s AND duration >= 3 GROUP BY day ORDER BY day", (s, e))
+            "WHERE start_time >= %s AND start_time < %s AND duration >= 3 "
+            "AND instance_name LIKE 'LcRt%%' GROUP BY day ORDER BY day", (s, e))
         daily_stats = cursor.fetchall()
 
         cursor.execute(
             "SELECT HOUR(start_time) as hr, COUNT(*) as cnt FROM roller_alerts "
-            "WHERE start_time >= %s AND start_time < %s AND duration >= 3 GROUP BY hr ORDER BY hr", (s, e))
+            "WHERE start_time >= %s AND start_time < %s AND duration >= 3 "
+            "AND instance_name LIKE 'LcRt%%' GROUP BY hr ORDER BY hr", (s, e))
         hourly_stats = cursor.fetchall()
 
         cursor.execute(
             "SELECT COUNT(*) as cnt FROM roller_alerts "
-            "WHERE start_time >= %s AND start_time < %s AND duration >= 3 AND status = 'confirmed'", (s, e))
+            "WHERE start_time >= %s AND start_time < %s AND duration >= 3 AND status = 'confirmed' "
+            "AND instance_name LIKE 'LcRt%%'", (s, e))
         confirmed = cursor.fetchone()['cnt']
 
         return {
@@ -125,13 +244,39 @@ def query_monthly_data(start, end):
         conn.close()
 
 
+def _get_prev_month(year, month):
+    """计算上个月的年月"""
+    if month == 1:
+        return year - 1, 12
+    return year, month - 1
+
+
+def build_comparison(current, prev):
+    """构建环比对比数据"""
+    def _safe(cur, prv):
+        if prv == 0:
+            return 'N/A' if cur == 0 else '新增'
+        pct = (cur - prv) / prv * 100
+        return f"{'↑' if pct > 0 else '↓'}{abs(pct):.1f}%"
+    return {
+        'total': _safe(current['total'], prev['total']),
+        'total_cur': current['total'],
+        'total_prev': prev['total'],
+        'type_total': _safe(current['total'], prev['total']),
+        'confirmed': current['confirmed'],
+        'confirmed_prev': prev['confirmed'],
+        'avg_dur_cur': sum(a['duration'] for a in current['alerts']) / max(current['total'], 1),
+        'avg_dur_prev': sum(a['duration'] for a in prev['alerts']) / max(prev['total'], 1),
+    }
+
+
 # ==================== EHM 设备数据 ====================
 def fetch_ehm_stats():
     """从后端 Node.js 服务获取 EHM 真实更换/设备状态数据"""
     print("  正在获取 EHM 设备更换数据...")
     try:
-        # 更换统计
-        resp = requests.get(f'{BACKEND_URL}/api/stats/replace', timeout=90)
+        # 更换统计（按产线过滤，避免混入其他 ESP 产线）
+        resp = requests.get(f'{BACKEND_URL}/api/stats/replace', params={'line': LINE_NAME}, timeout=90)
         if resp.status_code != 200:
             print(f"  ⚠ 更换统计接口返回 {resp.status_code}")
             replace_data = None
@@ -140,7 +285,7 @@ def fetch_ehm_stats():
             replace_data = d.get('data') if str(d.get('code')) == '0' else None
 
         # 设备状态概览
-        resp2 = requests.get(f'{BACKEND_URL}/api/roller-status', timeout=90)
+        resp2 = requests.get(f'{BACKEND_URL}/api/roller-status', params={'line': LINE_NAME}, timeout=90)
         if resp2.status_code != 200:
             print(f"  ⚠ 设备状态接口返回 {resp2.status_code}")
             status_data = None
@@ -204,146 +349,284 @@ def fetch_ehm_stats():
 
 
 # ==================== 电流数据采集 ====================
-def _query_segment(attr_ids, dt, hours=2):
-    """查询指定日期某个时间段的电流数据，默认2小时窗口"""
+# 接口限制：单测点单次最多 10000 条；实测采样 2 次/秒，
+# 2 小时窗口需要 14400 条会被静默截断，因此统一按 60 分钟切片。
+SEGMENT_MINUTES = 60
+BATCH_SIZE = 20
+FETCH_WORKERS = 4
+SAMPLE_DAY_COUNT = 6
+RESERVOIR_SIZE = 2000
+CAP_THRESHOLD = 10000
+
+
+class SegmentError(Exception):
+    pass
+
+
+class _Acc:
+    """单测点电流聚合器：流式累计，避免百万级采样全部驻留内存。"""
+
+    __slots__ = ('total', 'n', 'sum', 'sumsq', 'min', 'max', 'reservoir', 'seen',
+                 'n_over', 'transitions', 'last_above', 'ref_b', 'ref_s')
+
+    def __init__(self, ref_b=None, ref_s=None):
+        self.total = 0
+        self.n = 0
+        self.sum = 0.0
+        self.sumsq = 0.0
+        self.min = float('inf')
+        self.max = float('-inf')
+        self.reservoir = []
+        self.seen = 0
+        self.n_over = 0            # 超过 baseline + 3σ 的采样数
+        self.transitions = 0       # 2A 阀值双向跨越次数（用于估算启停）
+        self.last_above = None
+        self.ref_b = ref_b
+        self.ref_s = ref_s
+
+    def add(self, value):
+        self.total += 1
+        above = value > 2.0
+        if self.last_above is not None and above != self.last_above:
+            self.transitions += 1
+        self.last_above = above
+        if not above:              # 剔除停机与启动过渡数据
+            return
+        self.n += 1
+        self.sum += value
+        self.sumsq += value * value
+        if value < self.min:
+            self.min = value
+        if value > self.max:
+            self.max = value
+        if self.ref_b and self.ref_s and value > self.ref_b + EXCEED_K * self.ref_s:
+            self.n_over += 1
+        # 蓄水池抽样，用少量样本估算 P5/P95
+        self.seen += 1
+        if len(self.reservoir) < RESERVOIR_SIZE:
+            self.reservoir.append(value)
+        else:
+            idx = random.randrange(self.seen)
+            if idx < RESERVOIR_SIZE:
+                self.reservoir[idx] = value
+
+    def merge(self, other):
+        self.total += other.total
+        self.n += other.n
+        self.sum += other.sum
+        self.sumsq += other.sumsq
+        self.n_over += other.n_over
+        self.transitions += other.transitions
+        if self.ref_b is None and other.ref_b:
+            self.ref_b, self.ref_s = other.ref_b, other.ref_s
+        if other.min < self.min:
+            self.min = other.min
+        if other.max > self.max:
+            self.max = other.max
+        for value in other.reservoir:
+            self.seen += 1
+            if len(self.reservoir) < RESERVOIR_SIZE:
+                self.reservoir.append(value)
+            else:
+                idx = random.randrange(self.seen)
+                if idx < RESERVOIR_SIZE:
+                    self.reservoir[idx] = value
+
+    def summary(self):
+        if self.n < 5:
+            return None
+        avg = self.sum / self.n
+        arr = np.asarray(self.reservoir, dtype=float)
+        # P5-P95 分位距替代峰峰值，避免开机/停机拉大范围
+        amplitude = float(np.percentile(arr, 95) - np.percentile(arr, 5))
+        var = max(self.sumsq / self.n - avg * avg, 0.0)
+        base = self.ref_b
+        std = self.ref_s or 0.0
+        z = (avg - base) / std if (base and std > 0) else None
+        return {
+            'avg_current': round(avg, 2),
+            'amplitude': round(amplitude, 2),
+            'std_dev': round(math.sqrt(var), 2),
+            'max_current': round(self.max, 2),
+            'min_current': round(self.min, 2),
+            'sample_count': self.total,
+            'working_count': self.n,
+            'exceed_rate': round(self.n_over / self.n, 4),
+            'run_ratio': round(self.n / self.total, 4) if self.total else 0.0,
+            'load_ratio': round(avg / base, 3) if base else None,
+            'z_score': round(z, 2) if z is not None else None,
+            'starts': int(round(self.transitions / 2.0)),
+        }
+
+
+def _query_segment(attr_ids, dt, minutes=SEGMENT_MINUTES, max_retries=3, refs=None):
+    """取一个时间窗的电流数据并就地聚合。
+    返回 (acc_map, row_count)。row_count 命中上限说明接口可能已截断。"""
+    refs = refs or {}
     start_ms = int(dt.timestamp() * 1000)
-    end_ms = int((dt + datetime.timedelta(hours=hours)).timestamp() * 1000)
+    end_ms = int((dt + datetime.timedelta(minutes=minutes)).timestamp() * 1000)
     payload = {
         'map': {str(a): None for a in attr_ids},
         'startTime': str(start_ms), 'endTime': str(end_ms),
     }
-    try:
-        resp = requests.post(QUERY_API, json=payload, timeout=60)
-        if resp.status_code != 200:
-            return None
-        d = resp.json()
-        if str(d.get('code')) != '0':
-            return None
-        raw = d.get('data', [])
-        if not isinstance(raw, list) or len(raw) == 0:
-            return None
-        result = {}
-        attr_id_set = set(str(a) for a in attr_ids)
-        for item in raw:
-            if not item.get('time'):
-                continue
-            for key in item:
-                if key == 'time' or key not in attr_id_set:
+    attr_id_set = set(str(a) for a in attr_ids)
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = requests.post(QUERY_API, json=payload, timeout=120)
+            if resp.status_code != 200:
+                raise SegmentError('HTTP %s' % resp.status_code)
+            d = resp.json()
+            if str(d.get('code')) != '0':
+                raise SegmentError('code=%s' % d.get('code'))
+            raw = d.get('data') or []
+            if not isinstance(raw, list) or not raw:
+                return {}, 0
+            accs = {}
+            for item in raw:
+                if not item.get('time'):
                     continue
-                val = item[key]
-                if val is not None and val != '':
+                for key, val in item.items():
+                    if key == 'time' or key not in attr_id_set:
+                        continue
+                    if val is None or val == '':
+                        continue
                     try:
-                        result.setdefault(key, []).append(float(val))
-                    except (ValueError, TypeError):
-                        pass
-        return result
-    except Exception:
-        return None
+                        num = float(val)
+                    except (TypeError, ValueError):
+                        continue
+                    acc = accs.get(key)
+                    if acc is None:
+                        ref_b, ref_s = refs.get(key, (None, None))
+                        acc = accs[key] = _Acc(ref_b, ref_s)
+                    acc.add(num)
+            return accs, len(raw)
+        except Exception as e:      # 网络/解析异常统一重试
+            last_err = e
+            if attempt < max_retries:
+                time.sleep(2 * attempt)
+    raise SegmentError(str(last_err))
 
 
-def fetch_current_analysis(year, month, top_rollers):
-    """从外部 API 获取整月电流数据，均匀采样覆盖全月。
-    策略: 每隔2天扫描一次，每个采样日分12个2小时段覆盖全天24小时。
-    API 限制: 每个测点每次最多返回 10000 条，2小时窗口确保安全不超限。"""
+def fetch_current_analysis(year, month, top_rollers=None):
+    """采样整月电流并流式聚合。
+
+    采样策略：整月均匀选取 SAMPLE_DAY_COUNT 个采样日，每个采样日覆盖 24 小时，
+    按 60 分钟切片（实测 2 次/秒，单窗口 7200 条，低于接口 10000 条上限）。
+    统计量边取边算，内存占用与原采样量无关。
+    """
     print("  正在获取整月辊道电流数据...")
     max_days = calendar.monthrange(year, month)[1]
 
-    attr_ids = []
-    for name in top_rollers:
-        aid = _ATTR_MAP.get(name)
-        if aid:
-            attr_ids.append(aid)
-    all_names = list(_ATTR_MAP.keys())
-    for name in all_names:
-        aid = _ATTR_MAP.get(name)
-        if aid and aid not in attr_ids:
-            attr_ids.append(aid)
+    attr_ids = sorted(set(_ATTR_MAP.values()))
     if not attr_ids:
         print("  ⚠ attr_ids 为空！")
-        return {}
-    print(f"  查询 {len(attr_ids)} 个点位")
+        return {}, {}
+    name_by_id = {aid: name for name, aid in _ATTR_MAP.items()}
+    print(f"  查询 {len(attr_ids)} 个辊道点位（已剔除 ZS 组）")
 
-    # 分批查询，每批最多10个点位，避免单次返回数据过大导致内存溢出
-    BATCH_SIZE = 10
+    refs = {}
+    for name, aid in _ATTR_MAP.items():
+        info = BASELINES.get(name)
+        if info and info['std'] > 0:
+            refs[str(aid)] = (info['baseline'], info['std'])
+    print(f"  越限判定基准：{len(refs)}/{len(attr_ids)} 个点位具备 baseline+3σ")
+
     attr_batches = [attr_ids[i:i + BATCH_SIZE] for i in range(0, len(attr_ids), BATCH_SIZE)]
-    print(f"  分 {len(attr_batches)} 批查询，每批最多 {BATCH_SIZE} 个点位")
+    day_count = max(1, min(SAMPLE_DAY_COUNT, max_days))
+    if day_count == 1:
+        sample_days = [max_days // 2]
+    else:
+        sample_days = sorted({int(round(1 + i * (max_days - 1) / (day_count - 1)))
+                              for i in range(day_count)})
+    seg_count = 24 * 60 // SEGMENT_MINUTES
+    total_tasks = len(sample_days) * seg_count * len(attr_batches)
+    print(f"  采样 {len(sample_days)} 天（{', '.join(str(d) for d in sample_days)} 日），"
+          f"每天 {seg_count} 个 {SEGMENT_MINUTES} 分钟窗口，每窗口 {len(attr_batches)} 批，"
+          f"共 {total_tasks} 次请求，并发 {FETCH_WORKERS}")
 
-    # 每隔2天扫描，确保整月均匀覆盖
-    sample_days = list(range(1, max_days + 1, 2))
-    # 全天24小时分12个2小时段: 0-2, 2-4, 4-6, ..., 22-24
-    segment_hours = list(range(0, 24, 2))
-    segments_per_day = len(segment_hours)
+    tasks = []
+    for day in sample_days:
+        base = datetime.datetime(year, month, day)
+        for seg in range(seg_count):
+            dt = base + datetime.timedelta(minutes=seg * SEGMENT_MINUTES)
+            for batch in attr_batches:
+                tasks.append((dt, batch))
 
-    total_days = len(sample_days)
-    total_queries = 0
-    total_success = 0
+    def _work(task):
+        dt, batch = task
+        accs, rows = _query_segment(batch, dt, refs=refs)
+        return len(batch), accs, rows
 
-    try:
-        combined = {}
-        prod_day_count = 0
-
-        for i, day in enumerate(sample_days, 1):
-            day_has_data = False
-            day_samples = 0
-
-            for seg_hr in segment_hours:
-                dt = datetime.datetime(year, month, day, seg_hr, 0, 0)
-                # 分批查询，每批独立请求
-                for batch in attr_batches:
-                    result = _query_segment(batch, dt, hours=2)
-                    total_queries += 1
-                    if result:
-                        total_success += 1
-                        for key, values in result.items():
-                            combined.setdefault(key, []).extend(values)
-                            day_has_data = True
-                            day_samples += len(values)
-                    del result  # 立即释放响应对象内存
-                    # 避免触发 API 限流
-                    time.sleep(0.2)
-
-            # 每天处理完后主动回收内存
-            gc.collect()
-
-            if day_has_data:
-                prod_day_count += 1
-            status = '\u2705' if day_has_data else '\u274c'
-            print(f"    [{i}/{total_days}] {month}/{day:02d} {status} "
-                  f"({day_samples} 条采样)")
-
-        total_samples = sum(len(v) for v in combined.values())
-        print(f"  扫描了 {total_days} 天，确认 {prod_day_count} 个生产日")
-        print(f"  共 {total_queries} 次查询，成功 {total_success} 次")
-        print(f"  整月聚合数据: {total_samples} 条采样")
-
-        if not combined:
-            print("  ⚠ 本月未获取到电流数据")
-            return {}
-
-        analysis = {}
-        rev_map = {v: k for k, v in _ATTR_MAP.items()}
-        for aid_str, values in combined.items():
-            if len(values) < 10:
+    combined = {}
+    done = 0
+    failed = 0
+    truncated = 0
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        futures = [pool.submit(_work, t) for t in tasks]
+        for fut in as_completed(futures):
+            done += 1
+            try:
+                points, accs, rows = fut.result()
+            except Exception:
+                failed += 1
                 continue
-            name = rev_map.get(int(aid_str), aid_str)
-            arr = np.array(values)
-            working = arr[arr > 1.0]
-            if len(working) < 5:
-                continue
-            avg_current = float(np.mean(working))
-            amplitude = float(np.max(working) - np.min(working))
-            analysis[name] = {
-                'avg_current': round(avg_current, 2),
-                'amplitude': round(amplitude, 2),
-                'max_current': round(float(np.max(working)), 2),
-                'min_current': round(float(np.min(working)), 2),
-                'sample_count': len(values),
-            }
-        print(f"  获取到 {len(analysis)} 个辊道的电流数据")
-        return analysis
-    except Exception as e:
-        print(f"  ⚠ 电流数据获取失败: {e}")
-        return {}
+            # 接口上限是“单测点每次” 10000 条，需按点位数折算后判断
+            if points and rows / points >= CAP_THRESHOLD:
+                truncated += 1
+            for aid, acc in accs.items():
+                cur = combined.get(aid)
+                if cur is None:
+                    combined[aid] = acc
+                else:
+                    cur.merge(acc)
+            if done % 100 == 0 or done == total_tasks:
+                print(f"    进度 {done}/{total_tasks}（失败 {failed}）", flush=True)
+
+    ok = done - failed
+    print(f"  请求完成：成功 {ok}/{done}，单点位命中 {CAP_THRESHOLD} 条上限 {truncated} 次")
+    if failed:
+        print(f"  ⚠ {failed} 个窗口请求失败，对应时段数据缺失")
+    if truncated:
+        print(f"  ⚠ {truncated} 个窗口触发接口上限，建议把 SEGMENT_MINUTES 调小")
+    if not combined:
+        print("  ⚠ 本月未获取到电流数据")
+        return {}, {
+            'points': 0, 'days': sample_days, 'attempts': done, 'ok': ok,
+            'failed': failed, 'truncated': truncated,
+            'samples_total': 0, 'samples_working': 0, 'theoretical': 0,
+        }
+
+    analysis = {}
+    for aid_str, acc in combined.items():
+        stat = acc.summary()
+        if not stat:
+            continue
+        try:
+            name = name_by_id.get(int(aid_str), aid_str)
+        except ValueError:
+            name = aid_str
+        analysis[name] = stat
+    total_samples = sum(a.total for a in combined.values())
+    working_samples = sum(a.n for a in combined.values())
+    print(f"  整月聚合 {total_samples} 条采样，覆盖 {len(analysis)} 个辊道")
+
+    meta = {
+        'points': len(analysis),
+        'target_points': len(attr_ids),
+        'days': sample_days,
+        'seg_count': seg_count,
+        'segment_minutes': SEGMENT_MINUTES,
+        'attempts': done,
+        'ok': ok,
+        'failed': failed,
+        'truncated': truncated,
+        'samples_total': total_samples,
+        'samples_working': working_samples,
+        'theoretical': len(sample_days) * seg_count * 7200 * len(attr_ids),
+        'baseline_points': len(refs),
+    }
+    return analysis, meta
 
 
 # ==================== 报告各章节 ====================
@@ -356,10 +639,331 @@ def build_cover(year, month):
         f"## 1#ESP层冷辊道 电机电流监测分析报告",
         f"*1#ESP Laminar Cooling Current Monitoring Report*\n",
         f"**{year}年{month:02d}月**\n",
+        f"**产线**：1#ESP 层冷辊道（1ESP1/1ESP2/1ESP3，共 {len(_ATTR_MAP)} 台）｜不含 2150 产线\n",
         f"京华日钢（日照）信息技术有限公司",
         f"{next_year}年{next_month:02d}月\n",
         "---\n",
     ])
+
+
+def _usage_map(ehm_data):
+    """EHM 使用率映射：(工段, 序号) -> 使用率(0~1)，取辊道/电机较大者。"""
+    out = {}
+    status = (ehm_data or {}).get('status') or {}
+    for r in status.get('rows') or []:
+        try:
+            grp = str(r.get('grp') or '')
+            seq = int(r.get('seq'))
+        except (TypeError, ValueError):
+            continue
+        ratios = []
+        for key in ('roll_ratio', 'motor_ratio'):
+            val = r.get(key)
+            if val is None:
+                continue
+            try:
+                ratios.append(float(val) / 100.0)
+            except (TypeError, ValueError):
+                pass
+        if ratios:
+            out[(grp, seq)] = max(out.get((grp, seq), 0.0), max(ratios))
+    return out
+
+
+def _hi_grade(hi):
+    if hi >= 85:
+        return 'A（健康）'
+    if hi >= 75:
+        return 'B（关注）'
+    if hi >= 60:
+        return 'C（预警）'
+    return 'D（重点）'
+
+
+def compute_health(data, current_data, ehm_data):
+    """设备健康指数（0-100）。
+    扣分项：越限率30 + 基线偏移25 + 波动系数20 + 报警15 + 寿命余量10，
+    单项封顶见附录 A 指标定义；未取到 baseline 时偏移项不计。"""
+    if not current_data:
+        return []
+    alert_cnt = {d['instance_name']: d['cnt'] for d in data.get('device_stats', [])}
+    usage = _usage_map(ehm_data)
+    rows = []
+    for name, v in current_data.items():
+        base = BASELINES.get(name, {})
+        b = base.get('baseline')
+        s = base.get('std') or 0.0
+        avg = v.get('avg_current') or 0.0
+        amp = v.get('amplitude') or 0.0
+        exceed = v.get('exceed_rate') or 0.0
+        z = (avg - b) / s if (b and s > 0) else 0.0
+        amp_ratio = amp / avg if avg > 0 else 0.0
+        cnt = alert_cnt.get(name, 0)
+        grp, seq = instance_to_group(name)
+        use = usage.get((grp, seq), 0.0)
+        penalty = (30 * min(1.0, exceed / 0.03)
+                   + 25 * min(1.0, abs(z) / 4.0)
+                   + 20 * min(1.0, amp_ratio / 0.60)
+                   + 15 * min(1.0, cnt / 5.0)
+                   + 10 * min(1.0, max(0.0, use - 0.8) / 0.2))
+        hi = max(0.0, 100.0 - penalty)
+        rows.append({
+            'name': name, 'grp': grp, 'seq': seq,
+            'hi': round(hi, 1), 'grade': _hi_grade(hi),
+            'avg': avg, 'amp': amp, 'exceed': exceed, 'z': z,
+            'alerts': cnt, 'usage': use, 'base': b, 'sigma': s,
+        })
+    rows.sort(key=lambda r: r['hi'])
+    return rows
+
+
+def build_one_pager(data, comparison, current_data, cur_meta, ehm_data, health, year, month):
+    """一页纸摘要：6 个核心数字 + 3 条结论 + 3 项行动。"""
+    total = data['total']
+    lines = ["## 一页纸摘要\n"]
+
+    hi_avg = sum(h['hi'] for h in health) / len(health) if health else None
+    exceed_avg = (sum(v.get('exceed_rate') or 0 for v in current_data.values()) / len(current_data)
+                  if current_data else None)
+    coverage = None
+    if cur_meta and cur_meta.get('theoretical'):
+        coverage = cur_meta['samples_total'] / cur_meta['theoretical'] * 100
+
+    overdue = warn = 0
+    if ehm_data and ehm_data.get('replace'):
+        rd = ehm_data['replace']
+        overdue = rd.get('rollOver', 0) + rd.get('motorOver', 0)
+        warn = rd.get('rollWarn', 0) + rd.get('motorWarn', 0)
+    d_count = len([h for h in health if h['hi'] < 60])
+
+    lines.append("| 指标 | 本月 | 口径 |")
+    lines.append("|------|------|------|")
+    lines.append(f"| 设备健康指数 | {hi_avg:.1f} | 0-100，≥85 健康 |" if hi_avg is not None
+                 else "| 设备健康指数 | — | 本月无电流数据 |")
+    comp = f"（环比{comparison['total']}）" if comparison else ''
+    lines.append(f"| 报警总数 | {total} 条{comp} | duration≥3s |")
+    lines.append(f"| 平均越限率 | {exceed_avg * 100:.2f}% | current>baseline+3σ 占比 |"
+                 if exceed_avg is not None else "| 平均越限率 | — | 无 baseline 或无数据 |")
+    lines.append(f"| 数据覆盖率 | {coverage:.1f}% | 实收/理论采样 |"
+                 if coverage is not None else "| 数据覆盖率 | — | 本月未采集 |")
+    lines.append(f"| 超期设备 | {overdue} 台 | 预警 {warn} 台 |")
+    lines.append(f"| 重点设备（HI<60） | {d_count} 台 | 需优先处置 |")
+    lines.append("")
+    lines.append(f"*统计范围：仅 {LINE_NAME} 辊道 {len(_ATTR_MAP)} 台；2150 产线为独立台账、"
+                 f"独立检测模型与独立报警表，不在本报告内。*\n")
+
+    # 三条结论
+    lines.append("### 核心结论\n")
+    concl = []
+    if health:
+        worst = health[:3]
+        if hi_avg >= 85:
+            level = '整体健康'
+        elif hi_avg >= 75:
+            level = '总体可控，存在局部风险'
+        else:
+            level = '需重点关注'
+        names = '、'.join(f"{h['name']}({h['grp']}/{h['seq']})" if h['grp'] else h['name']
+                         for h in worst)
+        concl.append(f"**设备健康**：全厂平均健康指数 **{hi_avg:.1f}**（{level}），"
+                     f"A/B/C/D 分级为 "
+                     f"{len([h for h in health if h['hi'] >= 85])}/"
+                     f"{len([h for h in health if 75 <= h['hi'] < 85])}/"
+                     f"{len([h for h in health if 60 <= h['hi'] < 75])}/"
+                     f"{d_count} 台；最弱三台为 {names}。")
+    if total >= 5:
+        top_type = data['type_stats'][0]
+        concl.append(f"**报警**：本月 {total} 条，{top_type['alert_type']}占比 "
+                     f"{top_type['cnt'] / max(total, 1) * 100:.1f}%，"
+                     f"涉及 {len(data['device_stats'])} 台设备。")
+    else:
+        concl.append(f"**报警**：本月仅 {total} 条（<5 条，分布统计不具统计意义），"
+                     f"以单点事件方式呈现，不作趋势判断。")
+    if current_data:
+        ex_sorted = sorted(current_data.items(), key=lambda kv: kv[1].get('exceed_rate') or 0,
+                           reverse=True)[:3]
+        ex_txt = '、'.join(f"{roller_number(n)}号({v.get('exceed_rate', 0) * 100:.2f}%)"
+                          for n, v in ex_sorted if (v.get('exceed_rate') or 0) > 0)
+        med = float(np.median([v['avg_current'] for v in current_data.values()]))
+        concl.append(f"**电流**：平均工作电流中位数 **{med:.2f}A**，越限率最高为 {ex_txt or '无越限'}。")
+    for c in concl[:3]:
+        lines.append(f"- {c}")
+    lines.append("")
+
+    # 三项行动
+    lines.append("### 优先行动\n")
+    lines.append("| 优先级 | 对象 | 行动 | 依据 |")
+    lines.append("|--------|------|------|------|")
+    acts = 0
+    for h in health[:3]:
+        if h['hi'] >= 75:
+            break
+        label = f"{h['name']}({h['grp']}/{h['seq']})" if h['grp'] else h['name']
+        reason = f"HI={h['hi']}，越限率{h['exceed'] * 100:.2f}%，Z={h['z']:.2f}"
+        lines.append(f"| 高 | {label} | 现场检查电流异常原因 | {reason} |")
+        acts += 1
+    if ehm_data and ehm_data.get('abnormal_rollers'):
+        overdue_rows = [r for r in ehm_data['abnormal_rollers'] if r.get('motor_status') == '超期']
+        overdue_rows.sort(key=lambda r: -(r.get('motor_days') or 0))
+        for r in overdue_rows[:2]:
+            lines.append(f"| 中 | {r['grp']}/{r['seq']} 电机 | 安排更换 | "
+                         f"超期{(r.get('motor_days') or 0):.0f}天 |")
+            acts += 1
+    if acts == 0:
+        lines.append("| - | 全厂 | 保持现有巡检频次 | 本月无高优先级异常 |")
+    lines.append("")
+    return '\n'.join(lines)
+
+
+def build_data_quality(cur_meta, data):
+    """数据完整性与采集口径说明"""
+    lines = ["## 1 数据与采集口径\n"]
+    if not cur_meta or not cur_meta.get('attempts'):
+        lines.append("本月未执行电流数据采集（--no-current 或采集失败），"
+                     "本报告的电流类指标不可用。\n")
+        return '\n'.join(lines)
+
+    attempts = cur_meta['attempts']
+    ok = cur_meta.get('ok', 0)
+    failed = cur_meta.get('failed', 0)
+    samples = cur_meta.get('samples_total', 0)
+    working = cur_meta.get('samples_working', 0)
+    theo = cur_meta.get('theoretical', 0)
+    coverage = samples / theo * 100 if theo else 0
+    run_ratio = working / samples * 100 if samples else 0
+    days = cur_meta.get('days') or []
+
+    lines.append("| 项目 | 数值 | 说明 |")
+    lines.append("|------|------|------|")
+    lines.append(f"| 采样点位 | {cur_meta.get('points', 0)} / {cur_meta.get('target_points', 0)} | 已剔除 ZS 转速点位 |")
+    lines.append(f"| 采样日 | {len(days)} 天（{', '.join(str(d) for d in days)} 日） | 整月均匀取样，每日 24 个窗口 |")
+    lines.append(f"| 时间窗口 | {cur_meta.get('segment_minutes', 60)} 分钟/窗 | 低于接口单点 10000 条上限 |")
+    lines.append(f"| 请求成功率 | {ok}/{attempts}（{ok / max(attempts, 1) * 100:.1f}%） | 失败 {failed} 个窗口 |")
+    lines.append(f"| 接口截断 | {cur_meta.get('truncated', 0)} 次 | 命中单点位 10000 条上限的窗口数 |")
+    lines.append(f"| 实收采样 | {samples:,} 条 | 理论 {theo:,} 条 |")
+    lines.append(f"| 数据覆盖率 | {coverage:.1f}% | 实收/理论 |")
+    lines.append(f"| 有效运行占比 | {run_ratio:.1f}% | 电流 >2.0A 的采样占比 |")
+    lines.append(f"| 基准值覆盖 | {cur_meta.get('baseline_points', 0)} 个点位 | 具备 baseline 与 σ，可算越限率 |")
+    lines.append("")
+
+    lines.append("**口径说明**")
+    lines.append("- 采样频率实测 2 次/秒；单窗口超 10000 条会被接口静默截断，故统一按 60 分钟切片。")
+    lines.append("- 电流统计仅纳入 >2.0A 的采样，剔除停机和启停过渡；停机时段不参与卡阻判定。")
+    lines.append("- 越限率 = 电流 > 个体基线 + 3σ 的采样数 / 运行采样数；基线由检测引擎 EMA（α=0.7）维护。")
+    if coverage < 95:
+        lines.append(f"- 本月覆盖率 {coverage:.1f}%，结论以已采时段为准；缺失时段不参与统计。")
+    lines.append("- 报警统计口径：`duration >= 3s`，同一设备 5 分钟窗口内去重。")
+    lines.append("")
+    if data.get('total', 0) < 5:
+        lines.append(f"- 本月报警仅 {data['total']} 条，涉及 {len(data.get('device_stats', []))} 台设备，"
+                     "占比、班次等分布指标不具统计意义，仅作事件记录。")
+        lines.append("")
+    return '\n'.join(lines)
+
+
+def build_health_section(health, current_data):
+    """设备健康总览：分级分布 + 重点关注清单"""
+    lines = ["## 2 设备健康总览\n"]
+    if not health:
+        lines.append("本月未采集电流数据，健康评分不可用。\n")
+        return '\n'.join(lines)
+
+    hi_avg = sum(h['hi'] for h in health) / len(health)
+    lines.append(f"全厂平均健康指数 **{hi_avg:.1f}**（A≥85，B 75~85，C 60~75，D<60）。"
+                 "评分由越限率、基线偏移、波动系数、报警频次、寿命余量五项扣分构成，"
+                 "权重与封顶见附录 A。\n")
+
+    grades = ['A（健康）', 'B（关注）', 'C（预警）', 'D（重点）']
+    lines.append("### 健康分级分布\n")
+    lines.append("| 分级 | 台数 | 占比 | 处置建议 |")
+    lines.append("|------|------|------|----------|")
+    advice = {'A（健康）': '常规巡检', 'B（关注）': '纳入观察名单',
+              'C（预警）': '本月安排点检', 'D（重点）': '优先停机检查/更换'}
+    for g in grades:
+        n = len([h for h in health if h['grade'] == g])
+        lines.append(f"| {g} | {n} | {n / len(health) * 100:.1f}% | {advice[g]} |")
+    lines.append("")
+
+    lines.append("### 重点关注设备（健康指数最低 10 台）\n")
+    lines.append("| 排名 | 设备(工段/序号) | 健康指数 | 分级 | 均流(A) | 基线(A) | 离散度Z | 越限率 | 报警次数 | 寿命使用率 |")
+    lines.append("|------|----------------|---------|------|--------|--------|--------|-------|---------|-----------|")
+    for i, h in enumerate(health[:10], 1):
+        label = f"{h['name']}({h['grp']}/{h['seq']})" if h['grp'] else h['name']
+        base = f"{h['base']:.2f}" if h['base'] else '-'
+        use = f"{h['usage'] * 100:.0f}%" if h['usage'] else '-'
+        lines.append(f"| {i} | {label} | {h['hi']} | {h['grade']} | {h['avg']:.2f} | {base} | "
+                     f"{h['z']:.2f} | {h['exceed'] * 100:.2f}% | {h['alerts']} | {use} |")
+    lines.append("")
+    lines.append("*Z =（本月均流 - 个体基线）/ 基线σ，|Z|>2 表示本月负载明显偏离历史稳态。*\n")
+    return '\n'.join(lines)
+
+
+def build_kpi_section(current_data, cur_meta):
+    """关键运行指标（KPI）"""
+    lines = ["## 3 关键运行指标\n"]
+    if not current_data:
+        lines.append("本月未采集电流数据，KPI 不可用。\n")
+        return '\n'.join(lines)
+
+    vals = list(current_data.values())
+    avgs = [v['avg_current'] for v in vals]
+    amps = [v['amplitude'] for v in vals]
+    exc = [v.get('exceed_rate') or 0 for v in vals]
+    run = [v.get('run_ratio') or 0 for v in vals]
+    loads = [v['load_ratio'] for v in vals if v.get('load_ratio')]
+    starts = [v.get('starts') or 0 for v in vals]
+
+    lines.append("| 指标 | 本月 | 口径 |")
+    lines.append("|------|------|------|")
+    lines.append(f"| 运行电流均值（中位数） | {np.median(avgs):.2f} A | 仅 >2.0A 采样 |")
+    lines.append(f"| 电流波动 P5-P95（中位数） | {np.median(amps):.2f} A | 剔除停机与启停过渡 |")
+    lines.append(f"| 负载率（中位数） | {np.median(loads):.2f} | 均流/个体基线 |" if loads
+                 else "| 负载率（中位数） | — | 无 baseline |")
+    lines.append(f"| 越限率（均值/最大） | {np.mean(exc) * 100:.2f}% / {max(exc) * 100:.2f}% | current>baseline+3σ |")
+    lines.append(f"| 运行时长占比（中位数） | {np.median(run) * 100:.1f}% | 电流 >2.0A |")
+    lines.append(f"| 启停次数（中位数/最大） | {int(np.median(starts))} / {int(max(starts))} | 2A 阀值双向跨越/2 |")
+    lines.append("")
+
+    # 工段汇总
+    groups = {}
+    for name, v in current_data.items():
+        grp, _ = instance_to_group(name)
+        if not grp:
+            continue
+        g = groups.setdefault(grp, {'n': 0, 'avg': [], 'exc': [], 'amp': []})
+        g['n'] += 1
+        g['avg'].append(v['avg_current'])
+        g['exc'].append(v.get('exceed_rate') or 0)
+        g['amp'].append(v['amplitude'])
+    if groups:
+        lines.append("### 工段运行对比\n")
+        lines.append("| 工段 | 点位数 | 均流中位(A) | 波动中位(A) | 越限率均值 |")
+        lines.append("|------|--------|------------|------------|-----------|")
+        for grp in sorted(groups):
+            g = groups[grp]
+            lines.append(f"| {grp} | {g['n']} | {np.median(g['avg']):.2f} | "
+                         f"{np.median(g['amp']):.2f} | {np.mean(g['exc']) * 100:.2f}% |")
+        lines.append("")
+
+    # 越限率TOP20
+    ex_sorted = sorted(current_data.items(), key=lambda kv: kv[1].get('exceed_rate') or 0, reverse=True)
+    ex_sorted = [(n, v) for n, v in ex_sorted if (v.get('exceed_rate') or 0) > 0][:15]
+    if ex_sorted:
+        lines.append("### 越限率 TOP15（超出个体基线 3σ 的时间占比）\n")
+        lines.append("| 序号 | 辊道(工段/序号) | 越限率 | 均流(A) | 基线(A) | 最大电流(A) | 启停次数 |")
+        lines.append("|------|----------------|-------|--------|--------|------------|---------|")
+        for i, (name, v) in enumerate(ex_sorted, 1):
+            grp, seq = instance_to_group(name)
+            label = f"{roller_number(name)}({grp}/{seq})" if grp else str(roller_number(name))
+            base = BASELINES.get(name, {}).get('baseline')
+            lines.append(f"| {i} | {label} | {v['exceed_rate'] * 100:.2f}% | {v['avg_current']:.2f} | "
+                         f"{base:.2f} | {v['max_current']:.2f} | {v.get('starts', 0)} |" if base else
+                         f"| {i} | {label} | {v['exceed_rate'] * 100:.2f}% | {v['avg_current']:.2f} | - | "
+                         f"{v['max_current']:.2f} | - |")
+        lines.append("")
+    else:
+        lines.append("本月无辊道触发越限（baseline+3σ），电流状态整体平稳。\n")
+    return '\n'.join(lines)
 
 
 def build_disclaimers():
@@ -379,7 +983,7 @@ def build_disclaimers():
 
 def build_fault_scope():
     return '\n'.join([
-        "## 监测故障范围\n",
+        "### 监测范围\n",
         "层冷辊道电机电流运行状态数据的及时、有效采集，受网络通畅、数据传输时间、以及工艺参数未接入的制约。目前可监测故障范围如下：\n",
         "- **辊道标高**：标高过高、标高过低",
         "- **辊道跳闸**：电流异常归零",
@@ -390,14 +994,16 @@ def build_fault_scope():
     ])
 
 
-def get_alert_level(alert_type):
+def get_alert_level(alert_type, duration=None):
+    """报警分级矩阵：类型 × 持续时长（定义见附录 A）。"""
+    dur = float(duration or 0)
     if '严重' in alert_type:
         return '一级'
-    elif '卡阻' in alert_type:
-        return '二级'
-    elif '跳闸' in alert_type:
-        return '三级'
-    elif '预警' in alert_type or '趋势' in alert_type:
+    if '跳闸' in alert_type:
+        return '二级' if dur >= 60 else '三级'
+    if '卡阻' in alert_type:
+        return '二级' if dur >= 30 else '三级'
+    if '预警' in alert_type or '趋势' in alert_type:
         return '四级'
     return '四级'
 
@@ -417,19 +1023,30 @@ def _auto_reason(alert_type, duration):
         return '电流呈持续升高趋势，需关注设备磨损或标高变化'
     return '电流异常'
 
-def build_stats_section(data, year, month):
+def build_stats_section(data, year, month, comparison=None):
     total = data['total']
     avg_dur = sum(a['duration'] for a in data['alerts']) / max(total, 1)
     total_dur = sum(a['duration'] for a in data['alerts'])
     device_count = len(data['device_stats'])
     lines = [
-        "## 报警统计汇总\n",
+        "## 4 报警与异常分析\n",
         f"### 数据概览\n",
         f"- **报告月份**：{year}年{month}月",
         f"- **报警总数**：{total} 条（涉及 {device_count} 台设备）",
         f"- **已确认**：{data['confirmed']} 条，**未确认**：{data['unconfirmed']} 条",
         f"- **平均持续时间**：{avg_dur:.1f} 秒，**累计故障时长**：{total_dur:.0f} 秒",
-        "",
+    ]
+    # 环比对比
+    if comparison:
+        lines.append(f"- **环比上月**：报警总数 {comparison['total']}（上月 {comparison['total_prev']} 条）")
+        avg_prev = comparison['avg_dur_prev']
+        if avg_prev > 0:
+            dur_chg = (avg_dur - avg_prev) / avg_prev * 100
+            lines.append(f"- **平均持续环比**：{'↑' if dur_chg > 0 else '↓'}{abs(dur_chg):.1f}%（上月 {avg_prev:.1f} 秒）")
+    lines.append("")
+    if total < 5:
+        lines.append(f"> 本月报警仅 {total} 条，类型占比、设备排名等分布指标不具统计意义，以下表格仅作事件清单使用。\n")
+    lines += [
         "### 报警类型分布\n",
         "| 报警类型 | 次数 | 占比 | 平均持续(秒) | 最大持续(秒) | 总持续(秒) |",
         "|---------|------|------|-------------|-------------|-----------|",
@@ -451,35 +1068,208 @@ def build_stats_section(data, year, month):
         lines.append(f"| {i} | {name} | {d['cnt']} | {d['trip_cnt']} | {d['block_cnt']} | "
                      f"{d['trend_cnt']} | {float(d['avg_dur'] or 0):.1f} | {float(d['max_dur'] or 0):.1f} |")
     lines.append("")
+
+    # 工段维度分析
+    group_stats = {}
+    for d in data['device_stats']:
+        grp, _ = instance_to_group(d['instance_name'])
+        if grp:
+            if grp not in group_stats:
+                group_stats[grp] = {'cnt': 0, 'trip': 0, 'block': 0, 'trend': 0, 'devices': 0}
+            group_stats[grp]['cnt'] += d['cnt']
+            group_stats[grp]['trip'] += d['trip_cnt']
+            group_stats[grp]['block'] += d['block_cnt']
+            group_stats[grp]['trend'] += d['trend_cnt']
+            group_stats[grp]['devices'] += 1
+    if group_stats:
+        lines += [
+            "### 工段报警分布\n",
+            "| 工段 | 设备数 | 报警总次数 | 跳闸 | 卡阻 | 预警 |",
+            "|------|--------|-----------|------|------|------|",
+        ]
+        for grp in sorted(group_stats.keys()):
+            g = group_stats[grp]
+            lines.append(f"| {grp} | {g['devices']} | {g['cnt']} | {g['trip']} | {g['block']} | {g['trend']} |")
+        lines.append("")
     return '\n'.join(lines)
 
 
-def build_alert_detail_table(data):
-    lines = ["## 报警信息总览\n"]
+def build_alert_detail_table(data, current_data=None):
+    """报警明细：等级矩阵 + 峰值与个体基线的对比，保证可追溯。"""
+    lines = ["## 5 报警明细与闭环\n"]
     if not data['alerts']:
         lines.append("本月无报警记录。\n")
         return '\n'.join(lines)
 
+    total = data['total']
+    confirmed = data.get('confirmed', 0)
+    rate = confirmed / total * 100 if total else 0
+    lines.append(f"本月共 {total} 条报警，已确认 **{confirmed}** 条（闭环率 {rate:.0f}%）。")
+    if confirmed == 0 and total:
+        lines.append("*审核建议：报警尚未确认，未形成“发现-确认-处理-验证”闭环，"
+                     "建议在系统内完成确认并填写处理措施。*")
+    lines.append("")
+
     lines.append("### 报警明细\n")
-    lines.append("| 序号 | 辊道号 | 等级 | 时间 | 持续(秒) | 类型 | 原因分析 |")
-    lines.append("|------|--------|------|------|---------|------|---------|")
+    lines.append("| 序号 | 设备(工段/序号) | 等级 | 开始时间 | 持续(秒) | 类型 | 峰值(A) | 基线(A) | 倍率 | 判定依据 |")
+    lines.append("|------|----------------|------|---------|---------|------|--------|--------|------|---------|")
     for i, a in enumerate(data['alerts'], 1):
-        num = roller_number(a['instance_name'])
-        level = get_alert_level(a['alert_type'])
-        start = a['start_time'].strftime('%m-%d %H:%M') if a['start_time'] else ''
+        name = a['instance_name']
+        grp, seq = instance_to_group(name)
+        label = f"{name}({grp}/{seq})" if grp else name
         dur = int(a.get('duration') or 0)
-        db_desc = (a.get('description') or '').strip()
-        if db_desc and len(db_desc) > 5 and '待分析' not in db_desc:
-            reason = db_desc.replace('|', '/').replace('\n', ' ')[:60]
+        level = get_alert_level(a['alert_type'], dur)
+        start = a['start_time'].strftime('%m-%d %H:%M') if a['start_time'] else ''
+        desc = (a.get('description') or '').strip()
+        peak = None
+        m = re.search(r'电流[大于超过]\s*([0-9.]+)\s*A', desc)
+        if m:
+            peak = float(m.group(1))
+        base = BASELINES.get(name, {}).get('baseline')
+        peak_txt = f"{peak:.1f}" if peak else '-'
+        base_txt = f"{base:.2f}" if base else '-'
+        ratio_txt = f"{peak / base:.2f}x" if (peak and base) else '-'
+        if peak and base:
+            evidence = f"峰值{peak:.1f}A，为基线{base:.2f}A 的{peak / base:.1f} 倍"
+        elif desc:
+            evidence = desc.replace('|', '/').replace('\n', ' ')[:40]
         else:
-            reason = _auto_reason(a['alert_type'], dur)
-        lines.append(f"| {i} | {num} | {level} | {start} | {dur} | {a['alert_type']} | {reason} |")
+            evidence = _auto_reason(a['alert_type'], dur)
+        lines.append(f"| {i} | {label} | {level} | {start} | {dur} | {a['alert_type']} | "
+                     f"{peak_txt} | {base_txt} | {ratio_txt} | {evidence} |")
+    lines.append("")
+    return '\n'.join(lines)
+
+
+def build_time_distribution(data):
+    """时段分布 + 重复报警识别（样本量 <5 时仅列事件，不推导规律）"""
+    lines = []
+    total = data.get('total', 0)
+    alerts = data.get('alerts', [])
+    if total < 5:
+        if not alerts:
+            return ''
+        lines.append("## 6 报警时间分布\n")
+        lines.append(f"本月报警 {total} 条（<5 条），样本量不足，仅列发生时刻，"
+                     "不作时段/班次规律分析。\n")
+        lines.append("| 设备 | 时间 | 类型 | 持续(秒) |")
+        lines.append("|------|------|------|---------|")
+        for a in alerts:
+            grp, seq = instance_to_group(a['instance_name'])
+            label = f"{a['instance_name']}({grp}/{seq})" if grp else a['instance_name']
+            when = a['start_time'].strftime('%m-%d %H:%M') if a['start_time'] else ''
+            lines.append(f"| {label} | {when} | {a['alert_type']} | {int(a.get('duration') or 0)} |")
+        lines.append("")
+        return '\n'.join(lines)
+
+    # 日分布分析
+    daily = data.get('daily_stats', [])
+    if daily and len(daily) > 1:
+        lines.append("## 6 报警时间分布\n")
+        lines.append("### 日期分布\n")
+        peak_day = max(daily, key=lambda x: x['cnt'])
+        avg_daily = sum(d['cnt'] for d in daily) / len(daily)
+        lines.append(f"报警分布在 **{len(daily)}** 天，日均 **{avg_daily:.1f}** 次。"
+                     f"报警最多的一天为 **{peak_day['day'].strftime('%m-%d')}**（{peak_day['cnt']}次）。")
+        # 标注密集日（超过日均 2 倍）
+        heavy_days = [d for d in daily if d['cnt'] > avg_daily * 2 and d['cnt'] >= 3]
+        if heavy_days:
+            day_strs = ', '.join(d['day'].strftime('%m-%d') for d in heavy_days)
+            lines.append(f"报警密集日：{day_strs}，建议关联当日生产工况排查。")
+        lines.append("")
+
+    # 小时分布分析
+    hourly = data.get('hourly_stats', [])
+    if hourly and len(hourly) > 1:
+        lines.append("### 时段分布\n")
+        peak_hr = max(hourly, key=lambda x: x['cnt'])
+        # 分三班：早班(8-16)、中班(16-0)、夜班(0-8)
+        shift_cnt = {'早班(08-16)': 0, '中班(16-00)': 0, '夜班(00-08)': 0}
+        for h in hourly:
+            hr = int(h['hr'])
+            if 8 <= hr < 16:
+                shift_cnt['早班(08-16)'] += h['cnt']
+            elif 16 <= hr < 24:
+                shift_cnt['中班(16-00)'] += h['cnt']
+            else:
+                shift_cnt['夜班(00-08)'] += h['cnt']
+        lines.append("报警最多时段为 **{}:00**，班组分布：".format(f"{int(peak_hr['hr']):02d}"))
+        lines.append("| 班组 | 报警次数 |")
+        lines.append("|------|---------|")
+        for shift, cnt in shift_cnt.items():
+            lines.append(f"| {shift} | {cnt} |")
+        lines.append("")
+
+    # 重复报警识别
+    alerts = data.get('alerts', [])
+    repeat_groups = {}
+    for a in alerts:
+        name = a['instance_name']
+        if name not in repeat_groups:
+            repeat_groups[name] = []
+        repeat_groups[name].append(a)
+    repeat_devices = {k: v for k, v in repeat_groups.items() if len(v) >= 3}
+    if repeat_devices:
+        lines.append("### 重复报警设备（≥3次）\n")
+        lines.append("以下设备本月报警频繁，建议重点排查根因：\n")
+        lines.append("| 设备 | 报警次数 | 主要类型 | 最近一次 |")
+        lines.append("|------|---------|---------|---------|")
+        for name, als in sorted(repeat_devices.items(), key=lambda x: -len(x[1])):
+            grp, seq = instance_to_group(name)
+            label = f"{name}({grp}/{seq})" if grp else name
+            main_type = max(set(a['alert_type'] for a in als), key=lambda t: sum(1 for a in als if a['alert_type'] == t))
+            last_time = max(a['start_time'] for a in als).strftime('%m-%d %H:%M')
+            lines.append(f"| {label} | {len(als)} | {main_type} | {last_time} |")
+        lines.append("")
+
+    if lines:
+        return '\n'.join(lines)
+    return ''
+
+
+def build_action_items(data, ehm_data, health=None):
+    """下月行动计划"""
+    lines = ["## 10 下月行动计划\n"]
+    items = []
+
+    # 基于EHM超期设备
+    if ehm_data and ehm_data.get('abnormal_rollers'):
+        overdue = [r for r in ehm_data['abnormal_rollers'] if r.get('motor_status') == '超期']
+        # 按超期天数降序
+        overdue.sort(key=lambda r: -(r.get('motor_days') or 0))
+        for r in overdue[:5]:
+            grp_seq = f"{r['grp']}/{r['seq']}"
+            days = r.get('motor_days', 0)
+            items.append(('高', grp_seq, '安排更换', f'电机超期{days:.0f}天'))
+
+    # 基于报警高频设备
+    for d in data.get('device_stats', [])[:3]:
+        if d['cnt'] >= 3:
+            grp, seq = instance_to_group(d['instance_name'])
+            label = f"{d['instance_name']}({grp}/{seq})" if grp else d['instance_name']
+            main_type = '卡阻' if d['block_cnt'] > d['trip_cnt'] else '跳闸' if d['trip_cnt'] > 0 else '预警'
+            items.append(('中', label, '现场检查', f'本月{main_type}报警{d["cnt"]}次'))
+
+    # 基于预警设备
+    if ehm_data and ehm_data.get('abnormal_rollers'):
+        warning = [r for r in ehm_data['abnormal_rollers'] if r.get('motor_status') == '预警' and (r.get('motor_ratio') or 0) >= 90]
+        for r in warning[:3]:
+            grp_seq = f"{r['grp']}/{r['seq']}"
+            items.append(('中', grp_seq, '列入更换计划', f'电机使用率{r.get("motor_ratio")}%，预计下月超期'))
+
+    if items:
+        lines.append("| 优先级 | 设备 | 行动 | 原因 |")
+        lines.append("|--------|------|------|------|")
+        for priority, device, action, reason in items:
+            lines.append(f"| {priority} | {device} | {action} | {reason} |")
+    else:
+        lines.append("本月设备运行状态良好，暂无紧急行动项。")
     lines.append("")
     return '\n'.join(lines)
 
 
 def build_replacement_section(data, year, month, ehm_data=None):
-    lines = ["## 设备更换与状态概览\n"]
+    lines = ["## 8 设备更换与寿命状态\n"]
 
     if ehm_data and ehm_data.get('replace'):
         rd = ehm_data['replace']
@@ -549,14 +1339,14 @@ def build_replacement_section(data, year, month, ehm_data=None):
 
 
 def build_current_analysis_section(current_data):
-    lines = ["## 电流状态分析\n"]
+    lines = ["## 7 电流状态分析\n"]
     if not current_data:
         lines.append("本月未获取到足够的电流数据进行分析。\n")
         return '\n'.join(lines)
 
     # 电流波动分析
     lines.append("### 电流波动分析\n")
-    lines.append("电流波动幅度反映辊道运行平稳性，波动越大说明机械或电气问题越突出。以下基于采样时段内各辊道电流最大值与最小值之差计算。\n")
+    lines.append("电流波动幅度反映辊道运行平稳性，波动越大说明机械或电气问题越突出。以下基于采样时段内各辊道电流P5-P95分位距计算（排除停机过渡）。\n")
 
     amp_sorted = sorted(current_data.items(), key=lambda x: x[1]['amplitude'], reverse=True)
     if amp_sorted:
@@ -573,10 +1363,10 @@ def build_current_analysis_section(current_data):
             lines.append("所有辊道电流波动均在正常范围内。\n")
 
     lines.append("**电流波动 TOP5**：\n")
-    lines.append("| 序号 | 辊道号 | 波动幅度(A) | 最大电流(A) | 最小电流(A) |")
-    lines.append("|------|--------|------------|------------|------------|")
+    lines.append("| 序号 | 辊道号 | 波动幅度P5-P95(A) | 标准差(A) | 平均电流(A) |")
+    lines.append("|------|--------|---------------|-----------|-------------|")
     for i, (name, v) in enumerate(amp_sorted[:5], 1):
-        lines.append(f"| {i} | {roller_number(name)} | {v['amplitude']:.2f} | {v['max_current']:.2f} | {v['min_current']:.2f} |")
+        lines.append(f"| {i} | {roller_number(name)} | {v['amplitude']:.2f} | {v.get('std_dev', 0):.2f} | {v['avg_current']:.2f} |")
     lines.append("")
 
     # 工作电流分布
@@ -674,68 +1464,290 @@ AI_SECTIONS = [
     {
         'title': '报警信息分析',
         'data_keys': ['alert'],
-        'prompt_tpl': '根据以下{year}年{month}月报警数据，写一段200-300字的中文报警信息分析。'
-                      '要求：分析报警总体趋势、各类型占比和特点、时间分布规律。直接输出分析内容，不要标题编号。',
+        'prompt_tpl': '根据以下{year}年{month}月报警数据，按以下结构输出分析（200-300字）：\n'
+                      '1. 总体判断（一句话结论）\n'
+                      '2. 关键发现（2-3个要点）\n'
+                      '3. 风险提示（最需要关注的问题）\n'
+                      '直接输出内容，不要标题编号。',
     },
     {
         'title': '重点设备诊断',
         'data_keys': ['device'],
-        'prompt_tpl': '根据以下{year}年{month}月设备报警排名数据，写一段200-300字的中文重点设备诊断分析。'
-                      '要求：指出故障最多的设备、分析其故障模式、评估风险等级。直接输出分析内容，不要标题编号。',
+        'prompt_tpl': '根据以下{year}年{month}月设备报警数据，按以下结构输出分析（200-300字）：\n'
+                      '1. 故障最多设备及其故障模式\n'
+                      '2. 风险评估（高/中/低）\n'
+                      '3. 建议措施\n'
+                      '直接输出内容，不要标题编号。',
     },
     {
         'title': '电流趋势分析',
         'data_keys': ['current'],
-        'prompt_tpl': '根据以下{year}年{month}月整月电流采样数据，写一段200-300字的中文电流趋势分析。'
-                      '要求：分析电流波动情况、均流分布特点、是否存在异常辊道。直接输出分析内容，不要标题编号。',
+        'prompt_tpl': '根据以下{year}年{month}月电流采样数据，按以下结构输出分析（200-300字）：\n'
+                      '1. 电流波动总体情况\n'
+                      '2. 异常辊道识别（波动偏大或均流偏高）\n'
+                      '3. 建议关注点\n'
+                      '直接输出内容，不要标题编号。',
     },
     {
         'title': '设备健康与维护建议',
         'data_keys': ['device', 'ehm'],
-        'prompt_tpl': '根据以下{year}年{month}月设备报警和EHM设备状态数据，写一段200-300字的中文维护建议。'
-                      '要求：结合报警频次和设备超期/预警情况，给出具体维护优先级和建议。直接输出分析内容，不要标题编号。',
-    },
-    {
-        'title': '下月关注设备',
-        'data_keys': ['alert', 'device', 'current', 'ehm'],
-        'prompt_tpl': '根据以下{year}年{month}月全部运维数据摘要，写一段150-200字的中文下月关注设备清单。'
-                      '要求：列出下月需要重点监控的3-5台设备，并说明原因。直接输出分析内容，不要标题编号。',
+        'prompt_tpl': '根据以下{year}年{month}月设备状态数据，按以下结构输出分析（200-300字）：\n'
+                      '1. 超期/预警设备总体情况\n'
+                      '2. 优先更换建议（按超期天数排序）\n'
+                      '3. 预防性维护建议\n'
+                      '直接输出内容，不要标题编号。',
     },
 ]
 
 
-def generate_ai_analysis(data_summary, year, month, model=OLLAMA_MODEL):
-    """分段生成 AI 分析，每段独立调用 Ollama"""
+def _split_sections(text):
+    """把规则模板分析按 ### 标题拆成 {标题: 正文}，供 AI 分段兜底"""
+    result = {}
+    for block in re.split(r'\n(?=### )', text or ''):
+        block = block.strip()
+        if not block.startswith('### '):
+            continue
+        title, _, body = block[4:].partition('\n')
+        result[title.strip()] = body.strip()
+    return result
+
+
+def generate_ai_analysis(data_summary, year, month, model=OLLAMA_MODEL, fallbacks=None):
+    """分段生成 AI 分析，每段独立调用 Ollama；输出过短时用规则模板兜底"""
+    fallbacks = fallbacks or {}
     print(f"  分 {len(AI_SECTIONS)} 段生成 AI 分析...")
     sections = []
     for i, sec in enumerate(AI_SECTIONS, 1):
         sec_data = '\n'.join(data_summary.get(k, '') for k in sec['data_keys'])
         prompt = sec['prompt_tpl'].format(year=year, month=month)
-        full_prompt = f"{prompt}\n\n数据：\n{sec_data}"
 
-        print(f"    [{i}/{len(AI_SECTIONS)}] 生成「{sec['title']}」...", end=' ')
-        result = call_ollama(full_prompt, model)
-        if result:
-            result = result.strip()
+        print(f"    [{i}/{len(AI_SECTIONS)}] 生成「{sec['title']}」...", end=' ', flush=True)
+        result = call_ollama(f"{prompt}\n\n数据：\n{sec_data}", model)
+
+        # 质量闸门：输出过短通常是模型开小差，用精简数据再试一次
+        if result and len(result) < 80:
+            print(f"过短({len(result)}字)重试...", end=' ', flush=True)
+            compact = '\n'.join(ln for ln in sec_data.splitlines() if ln.strip())[:800]
+            retry = call_ollama(f"{prompt}\n\n数据：\n{compact}", model)
+            if retry and len(retry) > len(result):
+                result = retry
+
+        if result and len(result) >= 80:
             sections.append(f"### {sec['title']}\n\n{result}")
             print(f"✅ {len(result)}字符")
         else:
-            sections.append(f"### {sec['title']}\n\n*（AI 分析未生成）*")
-            print("⚠ 未生成")
+            body = fallbacks.get(sec['title'], '')
+            if body:
+                print("⚠ AI 未生成，已用规则模板兜底")
+            else:
+                body = '（本月数据不足，未生成分析）'
+                print("⚠ 未生成")
+            sections.append(f"### {sec['title']}\n\n{body}")
 
     return '\n\n'.join(sections)
 
 
-def call_ollama(prompt, model=OLLAMA_MODEL, max_retries=2):
-    """调用 Ollama 生成 AI 分析，支持重试"""
-    print(f"  调用 Ollama ({model}) 生成 AI 分析...")
+def generate_rule_based_analysis(data, current_data, ehm_data, year, month):
+    """规则模板兜底 AI 分析，确保报告始终有分析内容"""
+    total = data['total']
+    device_count = len(data['device_stats'])
+    sections = []
+
+    # 报警信息分析
+    alert_lines = ["### 报警信息分析\n"]
+    if total == 0:
+        alert_lines.append(f"{year}年{month}月无报警记录，设备运行状态良好。")
+    else:
+        alert_lines.append(f"本月共报警 **{total}** 条，涉及 **{device_count}** 台设备。")
+        for t in data['type_stats']:
+            pct = t['cnt'] / max(total, 1) * 100
+            alert_lines.append(f"{t['alert_type']}占{pct:.0f}%（{t['cnt']}次），平均持续{float(t['avg_dur'] or 0):.1f}秒。")
+        # 时段特征
+        hourly = data.get('hourly_stats', [])
+        if hourly:
+            peak = max(hourly, key=lambda x: x['cnt'])
+            alert_lines.append(f"报警多发时段为 **{int(peak['hr']):02d}:00**。")
+    sections.append('\n'.join(alert_lines))
+
+    # 重点设备诊断
+    device_lines = ["### 重点设备诊断\n"]
+    if data['device_stats']:
+        top = data['device_stats'][:3]
+        for d in top:
+            grp, seq = instance_to_group(d['instance_name'])
+            label = f"{d['instance_name']}({grp}/{seq})" if grp else d['instance_name']
+            main_type = '卡阻' if d['block_cnt'] > d['trip_cnt'] else '跳闸' if d['trip_cnt'] > 0 else '预警'
+            risk = '高' if d['cnt'] >= 5 else '中' if d['cnt'] >= 3 else '低'
+            device_lines.append(f"**{label}**：{d['cnt']}次报警，主要为{main_type}，风险{risk}。")
+        if top[0]['cnt'] >= 5:
+            device_lines.append(f"建议对{top[0]['instance_name']}进行现场检查，评估是否需要更换或检修。")
+    else:
+        device_lines.append("本月无设备报警。")
+    sections.append('\n'.join(device_lines))
+
+    # 电流趋势分析
+    current_lines = ["### 电流趋势分析\n"]
+    if current_data:
+        currents = [v['avg_current'] for v in current_data.values()]
+        med = float(np.median(currents))
+        current_lines.append(f"全部辊道平均工作电流中位数 **{med:.2f}A**。")
+        # 异常辊道
+        amp_sorted = sorted(current_data.items(), key=lambda x: x[1]['amplitude'], reverse=True)
+        if amp_sorted:
+            amps = [v['amplitude'] for _, v in amp_sorted]
+            q1, q3 = np.percentile(amps, 25), np.percentile(amps, 75)
+            upper = q3 + 1.5 * (q3 - q1)
+            outliers = [roller_number(n) for n, v in amp_sorted if v['amplitude'] > upper]
+            if outliers:
+                nums = ', '.join(f"{n}号" for n in outliers[:5])
+                current_lines.append(f"波动异常辊道：{nums}，建议关注机械状态。")
+            else:
+                current_lines.append("所有辊道电流波动在正常范围内。")
+    else:
+        current_lines.append("本月未获取到足够的电流数据。")
+    sections.append('\n'.join(current_lines))
+
+    # 维护建议
+    maint_lines = ["### 设备健康与维护建议\n"]
+    if ehm_data and ehm_data.get('abnormal_rollers'):
+        overdue = [r for r in ehm_data['abnormal_rollers'] if r.get('motor_status') == '超期']
+        if overdue:
+            maint_lines.append(f"当前 **{len(overdue)}** 台电机超期运行。")
+            for r in overdue[:3]:
+                days = r.get('motor_days', 0)
+                maint_lines.append(f"{r['grp']}/{r['seq']}已超期{days:.0f}天，建议优先安排更换。")
+        warning = [r for r in ehm_data['abnormal_rollers'] if r.get('motor_status') == '预警']
+        if warning:
+            maint_lines.append(f"另有 **{len(warning)}** 台预警设备，建议列入下月更换计划。")
+    else:
+        maint_lines.append("建议根据报警频次安排常规点检。")
+    sections.append('\n'.join(maint_lines))
+
+    return '\n\n'.join(sections)
+
+
+def generate_charts(data, current_data, year, month, health=None):
+    """生成报告图表（matplotlib）。无中文字体时自动改用英文标签。"""
+    if not HAS_MATPLOTLIB:
+        return {}
+
+    def L(zh, en):
+        return zh if CHART_CJK else en
+
+    def type_label(name):
+        if CHART_CJK:
+            return name
+        for cn, en in (('严重跳闸', 'Severe trip'), ('跳闸', 'Trip'), ('卡阻', 'Block'),
+                       ('预警', 'Warning'), ('趋势', 'Trend')):
+            if cn in (name or ''):
+                return en
+        return name
+
+    charts = {}
+    try:
+        # 1. 报警日趋势
+        daily = data.get('daily_stats', [])
+        if daily:
+            fig, ax = plt.subplots(figsize=(8, 3))
+            days = [d['day'].strftime('%m-%d') for d in daily]
+            cnts = [d['cnt'] for d in daily]
+            ax.bar(days, cnts, color='#409eff', alpha=0.7)
+            ax.set_title(L(f'{year}年{month}月报警日趋势', f'Daily alerts {year}-{month:02d}'), fontsize=12)
+            ax.set_ylabel(L('报警次数', 'Alerts'))
+            ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+            ax.margins(y=0.12)
+            plt.xticks(rotation=45, fontsize=8)
+            plt.tight_layout()
+            buf = io.BytesIO()
+            fig.savefig(buf, format='png', dpi=120)
+            plt.close(fig)
+            buf.seek(0)
+            charts['daily'] = buf
+
+        # 2. 报警类型饼图
+        type_stats = data.get('type_stats', [])
+        if type_stats:
+            fig, ax = plt.subplots(figsize=(5, 4))
+            labels = [type_label(t['alert_type']) for t in type_stats]
+            sizes = [t['cnt'] for t in type_stats]
+            colors = ['#f56c6c', '#e6a23c', '#409eff', '#67c23a', '#909399'][:len(labels)]
+            ax.pie(sizes, labels=labels, colors=colors, autopct='%1.1f%%', startangle=90)
+            ax.set_title(L('报警类型分布', 'Alert type distribution'), fontsize=12)
+            plt.tight_layout()
+            buf = io.BytesIO()
+            fig.savefig(buf, format='png', dpi=120)
+            plt.close(fig)
+            buf.seek(0)
+            charts['type_pie'] = buf
+
+        # 3. 平均电流分布
+        if current_data:
+            fig, ax = plt.subplots(figsize=(8, 3.5))
+            sorted_by_avg = sorted(current_data.items(), key=lambda x: x[1]['avg_current'])
+            names = [L(f'{roller_number(n)}号', f'No.{roller_number(n)}')
+                     for n, _ in sorted_by_avg[:20]]
+            avgs = [v['avg_current'] for _, v in sorted_by_avg[:20]]
+            ax.barh(names, avgs, color='#409eff', alpha=0.7)
+            ax.set_title(L('辊道平均电流 TOP20（标高参考）', 'Avg current TOP20 (level reference)'), fontsize=12)
+            ax.set_xlabel(L('平均电流 (A)', 'Average current (A)'))
+            plt.yticks(fontsize=8)
+            plt.tight_layout()
+            buf = io.BytesIO()
+            fig.savefig(buf, format='png', dpi=120)
+            plt.close(fig)
+            buf.seek(0)
+            charts['current_bar'] = buf
+
+        # 4. 健康指数最低 15 台
+        if health:
+            fig, ax = plt.subplots(figsize=(8, 4))
+            worst = health[:15][::-1]
+            labels = [f"{h['name']}({h['grp']}/{h['seq']})" if h['grp'] else h['name'] for h in worst]
+            values = [h['hi'] for h in worst]
+            colors = ['#c0392b' if v < 60 else '#e67e22' if v < 75
+                      else '#f1c40f' if v < 85 else '#27ae60' for v in values]
+            ax.barh(labels, values, color=colors)
+            ax.set_xlim(0, 100)
+            ax.axvline(60, color='#c0392b', linestyle='--', linewidth=0.8)
+            ax.axvline(85, color='#27ae60', linestyle='--', linewidth=0.8)
+            ax.set_title(L('设备健康指数（最低 15 台）', 'Health index (bottom 15)'), fontsize=12)
+            ax.set_xlabel(L('健康指数', 'Health index'))
+            plt.yticks(fontsize=7)
+            plt.tight_layout()
+            buf = io.BytesIO()
+            fig.savefig(buf, format='png', dpi=120)
+            plt.close(fig)
+            buf.seek(0)
+            charts['health'] = buf
+
+        print(f"  ✅ 生成了 {len(charts)} 张图表")
+    except Exception as e:
+        print(f"  ⚠ 图表生成失败: {e}")
+    return charts
+
+def call_ollama(prompt, model=OLLAMA_MODEL, max_retries=2, num_predict=700):
+    """调用 Ollama 生成 AI 分析。
+    关闭思维链、限制输出长度、加重复惩罚，避免 CPU 端长时间复读。"""
     for attempt in range(1, max_retries + 1):
         try:
-            full_prompt = f'/no_think\n{prompt}'
-            resp = requests.post(OLLAMA_URL, json={
-                'model': model, 'prompt': full_prompt, 'stream': False,
-                'options': {'temperature': 0.3, 'num_predict': 4096},
-            }, timeout=1800)
+            payload = {
+                'model': model, 'prompt': prompt, 'stream': False,
+                'keep_alive': '10m',
+                'think': False,
+                'options': {
+                    'temperature': 0.3,
+                    'num_predict': num_predict,
+                    'repeat_penalty': 1.12,
+                    'stop': ['\n\n\n'],
+                },
+            }
+            resp = requests.post(OLLAMA_URL, json=payload, timeout=900)
+            think_disabled = True
+            if resp.status_code == 400 and 'think' in resp.text:
+                # 旧版本 Ollama 不认 think 字段，去掉后重试一次
+                payload.pop('think', None)
+                think_disabled = False
+                resp = requests.post(OLLAMA_URL, json=payload, timeout=900)
             if resp.status_code != 200:
                 print(f"  ⚠ Ollama 返回 {resp.status_code}")
                 if attempt < max_retries:
@@ -744,20 +1756,20 @@ def call_ollama(prompt, model=OLLAMA_MODEL, max_retries=2):
                     continue
                 return None
             result = resp.json()
-            response = result.get('response', '')
+            response = (result.get('response') or '').strip()
             if not response and result.get('thinking'):
                 response = result['thinking']
             if not response:
                 return None
-            # 后处理: 清理思维链内容
-            response = _strip_thinking(response)
+            if not think_disabled:
+                response = _strip_thinking(response)
             response = _clean_ai_output(response)
             return response if response else None
         except requests.exceptions.ConnectionError:
             print("  ⚠ 无法连接 Ollama，请确认 ollama serve 已运行")
             return None
         except requests.exceptions.Timeout:
-            print(f"  ⚠ Ollama 超时 (1800s)")
+            print("  ⚠ Ollama 超时 (900s)")
             if attempt < max_retries:
                 print(f"    第 {attempt} 次重试...")
                 time.sleep(5)
@@ -983,20 +1995,127 @@ def _clean_ai_output(text):
 
 
 # ==================== 报告组装 ====================
-def generate_report(year, month, data, current_data, ehm_data=None, ai_analysis=None):
+def build_appendix(data, current_data, cur_meta):
+    """附录：指标定义、点位清单、缺失说明、规则版本、报告声明"""
+    lines = ["## 附录\n", "### A 指标定义与计算口径\n"]
+    lines.append("| 指标 | 定义 / 公式 | 说明 |")
+    lines.append("|------|------------|------|")
+    rows = [
+        ('设备健康指数 HI', '100 - [30×min(1,越限率/3%) + 25×min(1,|Z|/4) + 20×min(1,波动系数/0.60) + 15×min(1,报警次数/5) + 10×min(1,max(0,寿命使用率-80%)/20%)]', '0-100，越高越健康；A≥85、B 75-85、C 60-75、D<60'),
+        ('越限率', '电流 > 基线 + 3σ 的采样数 / 运行采样数', '基线由检测引擎 EMA(α=0.7) 维护'),
+        ('负载率', '本月均流 / 个体基线', '>1 表示本月负载重于历史稳态'),
+        ('离散度 Z', '(本月均流 - 个体基线) / 基线σ', '|Z|>2 视为明显偏离'),
+        ('波动系数', 'P5-P95 分位距 / 均流', '剔除停机与启停过渡'),
+        ('运行时长占比', '电流 >2.0A 采样数 / 总采样数', '乘 720 可换算为月度运行小时'),
+        ('启停次数', '2A 阀值双向跨越次数 / 2', '2Hz 采样，窗口边界可能少计，仅作相对比较'),
+        ('数据覆盖率', '实收采样 / (采样天数×24×7200×点位数)', '反映采集完整性'),
+        ('报警闭环率', '已确认报警数 / 报警总数', '反映发现-确认-处理闭环程度'),
+    ]
+    for a, b, c in rows:
+        lines.append(f"| {a} | {b} | {c} |")
+    lines.append("")
+
+    lines.append("**报警分级矩阵**\n")
+    lines.append("| 类型 | 条件 | 等级 |")
+    lines.append("|------|------|------|")
+    lines.append("| 严重跳闸 | 满足跳闸且持续 ≥600s | 一级 |")
+    lines.append("| 跳闸 | 持续 ≥60s | 二级 |")
+    lines.append("| 跳闸 | 持续 <60s | 三级 |")
+    lines.append("| 卡阻 | 持续 ≥30s | 二级 |")
+    lines.append("| 卡阻 | 持续 <30s | 三级 |")
+    lines.append("| 预警 / 趋势 | — | 四级 |")
+    lines.append("")
+
+    lines.append("### B 点位清单（按工段汇总）\n")
+    groups = {}
+    for name, aid in _ATTR_MAP.items():
+        grp, _ = instance_to_group(name)
+        g = groups.setdefault(grp or '-', {'n': 0, 'aid': []})
+        g['n'] += 1
+        g['aid'].append(aid)
+    lines.append("| 工段 | 点位数 | attr_id 范围 |")
+    lines.append("|------|--------|------------|")
+    for grp in sorted(groups):
+        g = groups[grp]
+        lines.append(f"| {grp} | {g['n']} | {min(g['aid'])} ~ {max(g['aid'])} |")
+    lines.append("")
+    lines.append("*完整台账（instance_name / attr_id / GDMC）见 meter_ledger.csv（仅 1#ESP，145 行）；"
+                 "个体基线见 roller_baselines.json；2150 产线台账为 detection_2150/meter_ledger_2150.csv，不属于本报告。*\n")
+
+    lines.append("### C 数据缺失与限制说明\n")
+    if cur_meta and cur_meta.get('attempts'):
+        theo = cur_meta.get('theoretical') or 0
+        samples = cur_meta.get('samples_total') or 0
+        cov = samples / theo * 100 if theo else 0
+        lines.append(f"- 本月采样 {len(cur_meta.get('days') or [])} 天，"
+                     f"请求 {cur_meta['ok']}/{cur_meta['attempts']} 成功，"
+                     f"失败 {cur_meta.get('failed', 0)} 个窗口，"
+                     f"数据覆盖率 {cov:.1f}%。")
+        if cur_meta.get('failed'):
+            lines.append("- 失败窗口对应时段数据缺失，未参与统计；若连续多窗口失败需检查接口可用性。")
+        if cur_meta.get('truncated'):
+            lines.append(f"- {cur_meta['truncated']} 个窗口命中单点位 10000 条上限，可能存在截断。")
+    else:
+        lines.append("- 本月未执行电流采集（--no-current 或采集失败），电流类指标不可用。")
+    lines.append("- 转速点位（ZS1-ZS5）为工段级数据，未参与单辊分析；单辊转速/线速度无测点。")
+    lines.append("- 工艺参数（钢种、规格、轧制节奏、温度）未接入，无法做工况归一化，"
+                 "跨月对比需考虑产品结构差异。")
+    lines.append("- 报警表未存峰值电流等数值字段，本报告峰值从描述文本解析，可能存在缺失。")
+    lines.append("- 月报为抽样分析（整月均匀取样），非全量连续统计，极短时异常可能未被覆盖。\n")
+
+    lines.append("### D 检测规则版本\n")
+    lines.append("| 项目 | 取值 |")
+    lines.append("|------|------|")
+    lines.append("| 检测引擎 | comprehensive_detection_v6 |")
+    lines.append("| 检测周期 | 300 秒 |")
+    lines.append("| 跳闸 | 组均流 >3.0A 且自身 <0.7A 连续 ≥3s |")
+    lines.append("| 严重跳闸 | 满足跳闸且持续 ≥600s |")
+    lines.append("| 卡阻 | 电流 >组均×1.30 且差值 >5.0A 持续 ≥3s |")
+    lines.append("| 趋势 | 偏差 >kσ 且线性斜率 >0.002A/s 持续 ≥60s |")
+    lines.append("| 基线 EMA | α=0.7；预警 k=3.0（兜底 2.0） |")
+    lines.append("| 去重窗口 | 5 分钟 |")
+    lines.append("")
+
+    lines.append("### E 报告声明\n")
+    disc = build_disclaimers().split('\n', 1)[-1].replace('---', '').strip()
+    lines.append(disc)
+    lines.append("")
+    return '\n'.join(lines)
+
+
+def generate_report(year, month, data, current_data, ehm_data=None, ai_analysis=None,
+                    comparison=None, cur_meta=None, health=None):
+    if health is None:
+        health = compute_health(data, current_data, ehm_data)
     sections = []
     sections.append(build_cover(year, month))
-    sections.append(build_disclaimers())
+    # 一页纸摘要
+    sections.append(build_one_pager(data, comparison, current_data, cur_meta, ehm_data,
+                                    health, year, month))
+    # 1 数据与口径
+    sections.append(build_data_quality(cur_meta, data))
     sections.append(build_fault_scope())
-    sections.append(build_stats_section(data, year, month))
-    sections.append(build_alert_detail_table(data))
-    sections.append(build_replacement_section(data, year, month, ehm_data))
+    # 2 健康总览 / 3 KPI
+    sections.append(build_health_section(health, current_data))
+    sections.append(build_kpi_section(current_data, cur_meta))
+    # 4-6 报警分析
+    sections.append(build_stats_section(data, year, month, comparison))
+    sections.append(build_alert_detail_table(data, current_data))
+    time_dist = build_time_distribution(data)
+    if time_dist:
+        sections.append(time_dist)
+    # 7 电流状态 / 8 设备寿命
     sections.append(build_current_analysis_section(current_data))
+    sections.append(build_replacement_section(data, year, month, ehm_data))
 
     if ai_analysis:
-        sections.append("## AI 运维分析\n")
+        sections.append("## 9 AI 运维分析\n")
         sections.append(ai_analysis)
         sections.append("")
+
+    # 10 行动计划
+    sections.append(build_action_items(data, ehm_data, health))
+    sections.append(build_appendix(data, current_data, cur_meta))
 
     sections.append("---\n*本报告由 ESP 层冷辊道智能监控系统自动生成*")
     return '\n'.join(sections)
@@ -1027,35 +2146,69 @@ def main():
     data = query_monthly_data(start, end)
     print(f"  查询到 {data['total']} 条报警记录")
 
+    # 环比查询
+    comparison = None
+    prev_year, prev_month = _get_prev_month(year, month)
+    try:
+        print(f"📊 正在查询上月数据（{prev_year}年{prev_month}月）...")
+        prev_start, prev_end = get_month_range(prev_year, prev_month)
+        prev_data = query_monthly_data(prev_start, prev_end)
+        comparison = build_comparison(data, prev_data)
+        print(f"  环比对比完成：上月 {prev_data['total']} 条")
+    except Exception as e:
+        print(f"  ⚠ 上月数据查询失败: {e}")
+
     current_data = {}
+    cur_meta = {}
     if not args.no_current:
         print("\n📈 正在获取电流数据...")
         top_rollers = [d['instance_name'] for d in data.get('device_stats', [])[:20]]
-        current_data = fetch_current_analysis(year, month, top_rollers)
+        current_data, cur_meta = fetch_current_analysis(year, month, top_rollers)
+        if cur_meta.get('theoretical'):
+            cov = cur_meta['samples_total'] / cur_meta['theoretical'] * 100
+            print(f"  数据覆盖率 {cov:.1f}%（{cur_meta['ok']}/{cur_meta['attempts']} 个窗口成功）")
 
     print("\n🔧 正在获取 EHM 设备数据...")
     ehm_data = fetch_ehm_stats()
 
     data_summary_for_ai = None
     ai_analysis = None
+    rule_analysis = None
     if not args.no_ai:
         print("\n🤖 正在调用 AI 生成分析...")
         data_summary_for_ai = build_data_summary(data, current_data, ehm_data, year, month)
-        ai_analysis = generate_ai_analysis(data_summary_for_ai, year, month, args.model)
+        # 先用规则模板生成一份兜底文本，AI 某段失败时逐段替换，避免报告出现空段
+        rule_analysis = generate_rule_based_analysis(data, current_data, ehm_data, year, month)
+        ai_analysis = generate_ai_analysis(data_summary_for_ai, year, month, args.model,
+                                           _split_sections(rule_analysis))
         if ai_analysis:
-            print(f"  ✅ AI 分析全部完成")
+            print("  ✅ AI 分析完成")
         else:
-            print("  ⚠ AI 分析未生成")
+            print("  ⚠ AI 分析未生成，使用规则模板兜底")
+
+    # 规则模板兜底（确保报告始终有分析内容）
+    if not ai_analysis:
+        print("\n📝 生成规则模板分析...")
+        ai_analysis = rule_analysis or generate_rule_based_analysis(
+            data, current_data, ehm_data, year, month)
+
+    # 生成图表
+    charts = {}
+    health = compute_health(data, current_data, ehm_data)
+    if not args.no_current:
+        print("\n📊 正在生成报告图表...")
+        charts = generate_charts(data, current_data, year, month, health=health)
 
     print("\n📄 正在组装报告...")
-    report = generate_report(year, month, data, current_data, ehm_data, ai_analysis)
+    report = generate_report(year, month, data, current_data, ehm_data, ai_analysis, comparison,
+                             cur_meta=cur_meta, health=health)
 
     os.makedirs(REPORT_DIR, exist_ok=True)
 
     if args.output == 'docx':
         try:
             from docx import Document
-            from docx.shared import Pt
+            from docx.shared import Pt, Inches
             from docx.enum.text import WD_ALIGN_PARAGRAPH
             doc = Document()
             style = doc.styles['Normal']
@@ -1134,6 +2287,22 @@ def main():
                 else:
                     doc.add_paragraph(s)
             flush_table()
+
+            # 嵌入图表
+            if charts:
+                doc.add_page_break()
+                doc.add_heading('数据可视化图表', level=1)
+                chart_order = [
+                    ('health', '设备健康指数分布'),
+                    ('daily', '报警日趋势'),
+                    ('type_pie', '报警类型分布'),
+                    ('current_bar', '辊道平均电流分布'),
+                ]
+                for key, title in chart_order:
+                    if key in charts:
+                        doc.add_heading(title, level=2)
+                        doc.add_picture(charts[key], width=Inches(6))
+                        doc.add_paragraph('')
 
             filename = f"日照1#ESP层冷辊道电机电流分析月度报告{year}年{month:02d}月.docx"
             filepath = os.path.join(REPORT_DIR, filename)

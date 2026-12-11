@@ -85,52 +85,59 @@ export interface ApiResponse<T> {
 
 // ==================== API 接口 ====================
 
+/** 产线标识：1#ESP（1ESP*，已接入电流）/ 2#~5#ESP（EHM 占位）/ 2150（2150G*，电机电流按辊道求和） */
+export type LineType = '1#ESP' | '2#ESP' | '3#ESP' | '4#ESP' | '5#ESP' | '2150'
+
 /**
  * 获取设备统计
+ * @param line 产线筛选（可选，不传返回全部）
  * @returns 设备统计数据
  */
-export function getEquipmentStats(): Promise<ApiResponse<EquipmentStats>> {
-  return request.get('/stats/equipment')
+export function getEquipmentStats(line?: LineType): Promise<ApiResponse<EquipmentStats>> {
+  return request.get('/stats/equipment', { params: line ? { line } : {} })
 }
 
 /**
  * 获取报警统计
  * @param period 时间范围: 'day' | 'week' | 'month'
  */
-export function getAlarmStats(period: string = 'month'): Promise<ApiResponse<AlarmStats>> {
-  return request.get('/stats/alarm', { params: { period } })
+export function getAlarmStats(period: string = 'month', line?: string): Promise<ApiResponse<AlarmStats>> {
+  return request.get('/stats/alarm', { params: { period, line } })
 }
 
 /**
  * 获取更换统计
+ * @param line EHM 产线名（如 1#ESP、2150），不传返回全部
  * @returns 更换统计数据
  */
-export function getReplaceStats(): Promise<ApiResponse<ReplaceStats>> {
-  return request.get('/stats/replace')
+export function getReplaceStats(line?: string): Promise<ApiResponse<ReplaceStats>> {
+  return request.get('/stats/replace', { params: line ? { line } : {} })
 }
 
 /**
  * 获取报警排行前五
  * @param period 时间范围: 'day' | 'week' | 'month'
  */
-export function getAlarmRank(period: string = 'day'): Promise<ApiResponse<AlarmRankItem[]>> {
-  return request.get('/stats/alarm-rank', { params: { period } })
+export function getAlarmRank(period: string = 'day', line?: string): Promise<ApiResponse<AlarmRankItem[]>> {
+  return request.get('/stats/alarm-rank', { params: { period, line } })
 }
 
 /**
  * 获取辊道电流数据
+ * @param line 产线筛选（可选，不传返回全部）
  * @returns 所有辊道的电流数据
  */
-export function getCurrentData(): Promise<ApiResponse<Record<string, RollerCurrent>>> {
-  return request.get('/current')
+export function getCurrentData(line?: LineType): Promise<ApiResponse<Record<string, RollerCurrent>>> {
+  return request.get('/current', { params: line ? { line } : {} })
 }
 
 /**
  * 获取转速数据
+ * @param line 产线筛选（可选，不传返回全部）
  * @returns 各组转速数据
  */
-export function getSpeedData(): Promise<ApiResponse<Record<string, SpeedData>>> {
-  return request.get('/speed')
+export function getSpeedData(line?: LineType): Promise<ApiResponse<Record<string, SpeedData>>> {
+  return request.get('/speed', { params: line ? { line } : {} })
 }
 
 /** 历史数据点 */
@@ -142,10 +149,11 @@ export interface HistoryPoint {
 
 /**
  * 获取辊道信息（按组）
+ * @param line 产线筛选（可选，不传返回全部）
  * @returns 按工段分组的辊道信息
  */
-export function getRollersByGroup(): Promise<ApiResponse<Record<string, any[]>>> {
-  return request.get('/rollers')
+export function getRollersByGroup(line?: LineType): Promise<ApiResponse<Record<string, any[]>>> {
+  return request.get('/rollers', { params: line ? { line } : {} })
 }
 
 /**
@@ -175,6 +183,7 @@ export function getRollerHistoryBatch(attrIds: number[], startTime: string, endT
 
 /** 辊道+电机状态数据行 */
 export interface RollerStatusRow {
+  line?: string
   grp: string
   seq: number
   roll_code: string | null
@@ -204,6 +213,8 @@ export interface RollerStatusMeta {
   updated_at: string
   build_ms: number
   scope: string
+  lines?: string[]
+  line_meta?: Record<string, { roll_total: number; motor_total: number; roll_cycle: number; roll_cycle_src: string; no_motor: string[] }>
   roll_total: number
   roll_raw: number
   roll_dup: number
@@ -265,7 +276,7 @@ export interface RollerHistoryResult {
  * 获取辊道+电机健康度聚合数据
  */
 export function getRollerStatusOverview(params?: {
-  group?: string; status?: string; kw?: string; sort?: string; order?: string
+  group?: string; status?: string; kw?: string; sort?: string; order?: string; line?: string
 }): Promise<ApiResponse<RollerStatusOverview>> {
   return request.get('/roller-status', { params })
 }
@@ -277,6 +288,99 @@ export function getRollerStatusOverview(params?: {
  */
 export function getRollerStatusHistory(code: string, by: 'node' | 'entity' = 'entity'): Promise<ApiResponse<RollerHistoryResult>> {
   return request.get(`/roller-status/history/${encodeURIComponent(code)}`, { params: { by } })
+}
+
+// ==================== 设备台账维护 ====================
+
+/** 台账行（设备名称 ↔ 点位ID 映射） */
+export interface LedgerRow {
+  id: number
+  instance_name: string
+  attr_id: string
+  GDMC: string
+  line: string
+  desc: string
+  updated_at: string | null
+}
+
+/** 台账提交体（新增/修改） */
+export interface LedgerPayload {
+  instance_name: string
+  attr_id: string
+  GDMC: string
+  description?: string
+}
+
+/**
+ * 查询台账列表
+ * @param line 产线筛选：'2150' / 'ESP'，不传返回全部
+ * @param kw 模糊关键字（名称/点位ID/工段/描述）
+ */
+export function getLedger(line?: string, kw?: string): Promise<ApiResponse<LedgerRow[]>> {
+  return request.get('/ledger', { params: { line, kw } })
+}
+
+/** 新增台账行 */
+export function createLedger(data: LedgerPayload): Promise<ApiResponse<{ id: number }>> {
+  return request.post('/ledger', data)
+}
+
+/** 修改台账行 */
+export function updateLedger(id: number, data: LedgerPayload): Promise<ApiResponse<{ id: number }>> {
+  return request.put(`/ledger/${id}`, data)
+}
+
+/** 删除台账行 */
+export function deleteLedger(id: number): Promise<ApiResponse<{ id: number }>> {
+  return request.delete(`/ledger/${id}`)
+}
+
+/** 批量导入结果 */
+export interface LedgerImportResult {
+  mode: string
+  inserted: number
+  updated: number
+  skipped: number
+  failed: number
+  errors: string[]
+}
+
+/** 批量导入台账（按设备名称判重：skip 跳过已存在 / overwrite 覆盖已存在） */
+export function importLedger(rows: LedgerPayload[], mode: 'skip' | 'overwrite'): Promise<ApiResponse<LedgerImportResult>> {
+  return request.post('/ledger/bulk', { rows, mode }, { timeout: 60000 })
+}
+
+// ==================== 高电流阈值配置 ====================
+
+/** 阈值行 */
+export interface ThresholdRow {
+  id: number
+  instance_name: string
+  attr_id: string
+  GDMC: string
+  line: string
+  high_threshold: number | null
+}
+
+/** 批量更新单项 */
+export interface ThresholdBulkItem {
+  id: number
+  high_threshold: number
+}
+
+/** 获取阈值列表 */
+export function getThresholds(line?: string): Promise<ApiResponse<ThresholdRow[]>> {
+  return request.get('/thresholds', { params: { line } })
+}
+
+/** 修改单点位阈值 */
+export function updateThreshold(id: number, highThreshold: number): Promise<ApiResponse<{ id: number; high_threshold: number }>> {
+  return request.put(`/thresholds/${id}`, { high_threshold: highThreshold })
+}
+
+/** 批量更新阈值 */
+export function updateThresholdsBulk(items: ThresholdBulkItem[]): Promise<ApiResponse<{ updated: number; failed: number; errors: string[] }>> {
+  return request.put('/thresholds/bulk', { items }, { timeout: 30000 })
 }
 
 // ==================== 月度报告 ====================

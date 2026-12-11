@@ -1,5 +1,14 @@
 <template>
   <div class="roller-status" v-loading="loading">
+    <!-- 产线切换 -->
+    <div class="line-switch-bar">
+      <span class="line-switch-label">产线</span>
+      <el-radio-group v-model="currentLine" size="default" @change="handleLineChange">
+        <el-radio-button v-for="l in LINE_OPTIONS" :key="l" :value="l">{{ l }}</el-radio-button>
+      </el-radio-group>
+      <span v-if="currentLine === '2150'" class="line-tip">2150 电机台账尚未录入 EHM，电机列暂显示 —</span>
+    </div>
+
     <!-- 顶部统计卡片 -->
     <el-row :gutter="16" class="stat-row">
       <el-col :span="6">
@@ -73,7 +82,7 @@
           <i class="dot dot-roll"></i>
           辊道字段（基准 {{ meta.roll_cycle || '-' }} 天＝{{ meta.roll_cycle_src || '实际更换中位数' }}）
         </span>
-        <span class="legend-item" style="margin-left: auto">
+        <span class="legend-item" style="margin-left: auto" v-if="currentLine !== '2150'">
           关联键：电机编码 = 辊道编码 + "01"
         </span>
       </div>
@@ -177,7 +186,7 @@
           刷新：{{ meta.updated_at || '—' }}
         </span>
         <span v-if="meta.no_motor?.length">
-          {{ meta.no_motor.length }} 个辊道无电机记录（{{ meta.no_motor.join('、') }}）
+          {{ meta.no_motor.length }} 个辊道无电机记录<template v-if="meta.no_motor.length <= 12">（{{ meta.no_motor.join('、') }}）</template>
         </span>
       </div>
       <div class="data-note">
@@ -249,6 +258,11 @@ import type {
 
 // ==================== 状态 ====================
 
+const LINE_OPTIONS = ['1#ESP', '2#ESP', '3#ESP', '4#ESP', '5#ESP', '2150']
+const LINE_STORAGE_KEY = 'roller-status-line'
+const storedLine = localStorage.getItem(LINE_STORAGE_KEY)
+const currentLine = ref<string>(LINE_OPTIONS.includes(storedLine || '') ? (storedLine as string) : '1#ESP')
+
 const loading = ref(false)
 const refreshing = ref(false)
 const rows = ref<RollerStatusRow[]>([])
@@ -291,6 +305,7 @@ async function fetchData(force = false) {
 
   try {
     const params: Record<string, string> = {
+      line: currentLine.value,
       group: filterGroup.value,
       status: filterStatus.value,
       sort: sortProp.value,
@@ -319,6 +334,13 @@ async function fetchData(force = false) {
 async function handleRefresh() {
   refreshing.value = true
   await fetchData(true)
+}
+
+function handleLineChange(line: string | number | boolean | undefined) {
+  const value = String(line ?? '1#ESP')
+  localStorage.setItem(LINE_STORAGE_KEY, value)
+  filterGroup.value = 'all'
+  fetchData()
 }
 
 function handleSortChange({ prop, order }: any) {
@@ -350,6 +372,7 @@ async function showHistory(nodeCode: string | null, label: string) {
 
 function exportCsv() {
   const params = new URLSearchParams({
+    line: currentLine.value,
     group: filterGroup.value,
     status: filterStatus.value,
     sort: sortProp.value,
@@ -359,7 +382,7 @@ function exportCsv() {
   // 通过 a 标签触发下载（走后端 utf-8-sig CSV）
   const a = document.createElement('a')
   a.href = `/api/roller-status/export.csv?${params.toString()}`
-  a.download = `roll_monitor_${filterGroup.value === 'all' ? '全部' : filterGroup.value}.csv`
+  a.download = `roll_monitor_${currentLine.value}_${filterGroup.value === 'all' ? '全部' : filterGroup.value}.csv`
   a.click()
 }
 
@@ -394,6 +417,9 @@ onMounted(() => fetchData())
 
 <style scoped>
 .roller-status { padding: 0; }
+.line-switch-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.line-switch-label { font-size: 13px; color: #666; font-weight: 600; }
+.line-tip { font-size: 12px; color: #d68a00; }
 .stat-row { margin-bottom: 16px; }
 .stat-card { text-align: center; }
 .stat-card.stat-motor { border-top: 3px solid #ff7a00; }

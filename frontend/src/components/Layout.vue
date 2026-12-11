@@ -35,6 +35,14 @@
           <el-icon><SetUp /></el-icon>
           <span>辊道状态</span>
         </el-menu-item>
+        <el-menu-item index="/ledger">
+          <el-icon><Notebook /></el-icon>
+          <span>设备台账</span>
+        </el-menu-item>
+        <el-menu-item index="/thresholds">
+          <el-icon><Setting /></el-icon>
+          <span>阈值配置</span>
+        </el-menu-item>
         <!--
         <el-menu-item index="/report">
           <el-icon><Document /></el-icon>

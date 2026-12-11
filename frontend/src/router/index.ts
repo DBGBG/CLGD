@@ -41,6 +41,18 @@ const router = createRouter({
           component: () => import('@/views/RollerStatus.vue'),
           meta: { title: '辊道状态' },
         },
+        {
+          path: 'ledger',
+          name: 'Ledger',
+          component: () => import('@/views/Ledger.vue'),
+          meta: { title: '设备台账' },
+        },
+        {
+          path: 'thresholds',
+          name: 'ThresholdConfig',
+          component: () => import('@/views/ThresholdConfig.vue'),
+          meta: { title: '阈值配置' },
+        },
         /*
         {
           path: 'report',

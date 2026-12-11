@@ -74,3 +74,23 @@ offline-pip/
 # generated reports (docx/md)
 reports/
 MEMORY_EXPORT.md
+
+# temp scripts & logs
+_batch_*.log
+_backend_*.log
+_tune_*
+add_2150_points.py
+init_baselines.py
+check_mileage.mjs
+meter_ledger.csv.bak-*
+ssl_backbone.pt
+ssl_recon_head.pt
+ssl_model.py
+ssl_detector.py
+ssl_pretrain.py
+comprehensive_detection_v5.py
+batch_detection_v5.py
+batch_detection.py
+_patent_figs/
+_piptmp/
+_pkg_v6/

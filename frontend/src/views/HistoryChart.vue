@@ -18,11 +18,11 @@
         placeholder="选择辊道"
         style="flex: 1; min-width: 240px;"
       >
-        <el-option-group v-for="group in rollerOptions" :key="group.groupName" :label="group.groupName">
+        <el-option-group v-for="group in rollerOptions" :key="group.groupName" :label="groupLabel(group.groupName)">
           <el-option
             v-for="r in group.rollers"
             :key="r.id"
-            :label="`${r.instance_name} (#${r.id})`"
+            :label="r.desc || `${r.instance_name} (#${r.id})`"
             :value="r.id"
           />
         </el-option-group>
@@ -63,7 +63,7 @@
     <!-- 统计摘要 -->
     <div class="stats-row" v-if="Object.keys(dataMap).length > 0">
       <div v-for="(info, idx) in rollerStats" :key="info.rollerId" class="stat-badge" :style="{ borderColor: colors[idx % colors.length] }">
-        <span class="stat-label" :style="{ color: colors[idx % colors.length] }">#{{ info.rollerId }} {{ rollerLookup[info.rollerId]?.instance_name }}</span>
+        <span class="stat-label" :style="{ color: colors[idx % colors.length] }">#{{ info.rollerId }} {{ rollerLookup[info.rollerId]?.desc || rollerLookup[info.rollerId]?.instance_name }}</span>
         <span class="stat-item">最大 <b>{{ info.max.toFixed(2) }}</b></span>
         <span class="stat-item">最小 <b>{{ info.min.toFixed(2) }}</b></span>
         <span class="stat-item">平均 <b>{{ info.avg.toFixed(2) }}</b></span>
@@ -81,7 +81,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, shallowRef, computed, onMounted, onUnmounted, nextTick, markRaw } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ArrowLeft, Search, Download } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
@@ -95,6 +95,8 @@ const route = useRoute()
 // ========== 辊道数据 ==========
 interface RollerItem {
   id: number
+  seq?: number
+  desc?: string
   attr_id: number
   instance_name: string
   current: number
@@ -112,6 +114,12 @@ const rollerOptions = computed(() =>
   rollerGroups.value.map(g => ({ groupName: g.name, rollers: g.rollers }))
 )
 
+// 组显示名：2150JQ{n} → n#卷取机，其余沿用组名
+const groupLabel = (name: string) => {
+  const m = /^2150JQ(\d+)$/.exec(name)
+  return m ? `${m[1]}#卷取机` : name
+}
+
 // 加载辊道列表（用于多选下拉）
 const loadRollerList = async () => {
   try {
@@ -121,11 +129,11 @@ const loadRollerList = async () => {
     Object.values(res.data).forEach((item: any) => {
       const gn = item.group
       if (!groupMap[gn]) groupMap[gn] = []
-      groupMap[gn].push({ id: item.id, attr_id: item.attr_id, instance_name: item.instance_name, current: item.current })
+      groupMap[gn].push({ id: item.id, seq: item.seq, desc: item.desc, attr_id: item.attr_id, instance_name: item.instance_name, current: item.current })
     })
     rollerGroups.value = Object.entries(groupMap)
       .filter(([name]) => !name.endsWith('Z'))
-      .map(([name, rollers]) => ({ name, rollers: rollers.sort((a, b) => a.id - b.id) }))
+      .map(([name, rollers]) => ({ name, rollers: rollers.sort((a, b) => (a.seq ?? a.id) - (b.seq ?? b.id)) }))
   } catch (e) {
     console.error('加载辊道列表失败:', e)
   }
@@ -134,7 +142,11 @@ const loadRollerList = async () => {
 // ========== 图表状态 ==========
 const selectedRollerIds = ref<number[]>([])
 const dateRange = ref<[Date, Date] | null>(null)
-const dataMap = ref<Record<string, HistoryPoint[]>>({})
+// 十万级点位对象不做深层响应式，避免被 Proxy 全部代理（内存与渲染开销极大）
+const dataMap = shallowRef<Record<string, HistoryPoint[]>>({})
+// 查询时一次性预计算的统计与时序边界，避免每次渲染重复遍历全量数据
+const statsMap = shallowRef<Record<number, { max: number; min: number; avg: number; count: number }>>({})
+const timeBounds = shallowRef<{ min: number; max: number } | null>(null)
 const loading = ref(false)
 const chartRef = ref<HTMLDivElement>()
 let chart: echarts.ECharts | null = null
@@ -146,16 +158,9 @@ const colors = [
 
 const rollerStats = computed(() =>
   selectedRollerIds.value.map(id => {
-    const pts = dataMap.value[String(rollerLookup.value[id]?.attr_id)] || []
-    if (pts.length === 0) return { rollerId: id, max: 0, min: 0, avg: 0, count: 0 }
-    const vals = pts.map(p => Number(p.currentValue))
-    return {
-      rollerId: id,
-      max: Math.max(...vals),
-      min: Math.min(...vals),
-      avg: vals.reduce((s, v) => s + v, 0) / vals.length,
-      count: vals.length,
-    }
+    const st = statsMap.value[id]
+    if (!st) return { rollerId: id, max: 0, min: 0, avg: 0, count: 0 }
+    return { rollerId: id, ...st }
   })
 )
 
@@ -170,24 +175,16 @@ const totalPoints = computed(() =>
 )
 
 const querySummaryInfo = computed(() => {
-  if (totalCount.value === 0 || !dateRange.value) return null
-  let minTime = Infinity, maxTime = -Infinity
-  Object.values(dataMap.value).forEach(pts => {
-    pts.forEach(p => {
-      const t = new Date(p.recordTime).getTime()
-      if (t < minTime) minTime = t
-      if (t > maxTime) maxTime = t
-    })
-  })
-  if (minTime === Infinity) return null
+  const bounds = timeBounds.value
+  if (totalCount.value === 0 || !dateRange.value || !bounds) return null
   const reqStart = dateRange.value[0].getTime()
   const reqEnd = dateRange.value[1].getTime()
   const reqRange = reqEnd - reqStart
-  const actualRange = maxTime - minTime
+  const actualRange = bounds.max - bounds.min
   const coverage = reqRange > 0 ? Math.min(100, Math.round(actualRange / reqRange * 100)) : 0
   return {
-    actualStart: fmtShort(new Date(minTime)),
-    actualEnd: fmtShort(new Date(maxTime)),
+    actualStartMs: bounds.min,
+    actualEndMs: bounds.max,
     coverage,
     pointCount: totalPoints.value,
   }
@@ -196,8 +193,8 @@ const querySummaryInfo = computed(() => {
 const coverageText = computed(() => {
   const info = querySummaryInfo.value
   if (!info) return ''
-  const hours = Math.round((new Date(info.actualEnd).getTime() - new Date(info.actualStart).getTime()) / 3600000 * 10) / 10
-  return `${info.actualStart} ~ ${info.actualEnd}（${hours}小时, ${info.coverage}%）`
+  const hours = Math.round((info.actualEndMs - info.actualStartMs) / 3600000 * 10) / 10
+  return `${fmtShort(new Date(info.actualStartMs))} ~ ${fmtShort(new Date(info.actualEndMs))}（${hours}小时, ${info.coverage}%）`
 })
 
 const isCoverageLow = computed(() => {
@@ -231,13 +228,39 @@ const queryHistory = async () => {
     Object.entries(raw).forEach(([key, arr]: [string, any]) => {
       map[key] = (arr || []).sort((a: any, b: any) => new Date(a.recordTime).getTime() - new Date(b.recordTime).getTime())
     })
-    dataMap.value = map
+
+    // 统计与时序边界一次性算好：十万级数据若放在 computed 中，每次渲染都会全量遍历
+    const stats: Record<number, { max: number; min: number; avg: number; count: number }> = {}
+    let minTime = Infinity
+    let maxTime = -Infinity
+    selectedRollerIds.value.forEach(id => {
+      const arr = map[String(rollerLookup.value[id]?.attr_id)] || []
+      let max = -Infinity, min = Infinity, sum = 0, n = 0
+      for (const p of arr) {
+        const v = Number(p.currentValue)
+        if (!Number.isFinite(v)) continue
+        if (v > max) max = v
+        if (v < min) min = v
+        sum += v
+        n++
+        const t = new Date(p.recordTime).getTime()
+        if (t < minTime) minTime = t
+        if (t > maxTime) maxTime = t
+      }
+      if (n > 0) stats[id] = { max, min, avg: sum / n, count: n }
+    })
+
+    dataMap.value = markRaw(map)
+    statsMap.value = stats
+    timeBounds.value = minTime === Infinity ? null : { min: minTime, max: maxTime }
     await nextTick()
     renderChart()
   } catch (e: any) {
     const msg = e?.message || '未知错误'
     ElMessage.error(`获取历史电流数据失败: ${msg}`)
     dataMap.value = {}
+    statsMap.value = {}
+    timeBounds.value = null
   } finally {
     loading.value = false
   }
@@ -285,7 +308,7 @@ const renderChart = () => {
     const rawPts = pts.map(p => [new Date(p.recordTime).getTime(), Number(p.currentValue)] as [number, number])
     const displayPts = downsamplePoints(rawPts, MAX_DISPLAY_POINTS)
     series.push({
-      name: `#${rollerId} ${roller.instance_name}`,
+      name: `#${rollerId} ${roller.desc || roller.instance_name}`,
       type: 'line',
       smooth: true,
       showSymbol: false,

@@ -11,6 +11,10 @@
         </div>
       </template>
       <div class="filter-row">
+        <el-radio-group v-model="filterLine" @change="handleFilterChange" style="margin-right: 12px">
+          <el-radio-button value="">1#ESP</el-radio-button>
+          <el-radio-button value="2150">2150</el-radio-button>
+        </el-radio-group>
         <el-radio-group v-model="filterStatus" @change="handleFilterChange">
           <el-radio-button value="">全部</el-radio-button>
           <el-radio-button value="unconfirmed">未确认</el-radio-button>
@@ -144,6 +148,7 @@ const pageSize = ref(10)
 const total = ref(0)
 const loading = ref(false)
 const filterStatus = ref('')
+const filterLine = ref('')
 const dateRange = ref<[string, string] | null>(null)
 
 const dateShortcuts = [
@@ -324,7 +329,7 @@ const renderAlarmChart = (pts: any[], alarm: AlarmItem) => {
         markArea: alarmStart && alarmEnd ? {
           silent: true,
           data: [[
-            { xAxis: alarmStart, itemStyle: { color: '#f56c6c20' }, label: { show: true, position: 'top', formatter: '告警区间', color: '#f56c6c', fontSize: 10 } },
+            { xAxis: alarmStart, itemStyle: { color: '#f56c6c55' }, label: { show: true, position: 'top', formatter: '告警区间', color: '#f56c6c', fontSize: 10 } },
             { xAxis: alarmEnd },
           ]],
         } : undefined,
@@ -382,6 +387,9 @@ const fetchAlarms = async (silent = false) => {
   if (!silent) loading.value = true
   try {
     const params: Record<string, string> = {}
+    if (filterLine.value) {
+      params.line = filterLine.value
+    }
     if (filterStatus.value) {
       params.status = filterStatus.value
     }
@@ -457,7 +465,7 @@ const handleAcknowledgeAll = async () => {
       '全部确认',
       { confirmButtonText: '确认', cancelButtonText: '取消', type: 'warning' }
     )
-    await axios.post('/api/alarms/acknowledge-all')
+    await axios.post('/api/alarms/acknowledge-all', { line: filterLine.value || undefined })
     ElMessage.success('全部报警已确认')
     // 刷新列表
     await fetchAlarms()
@@ -502,7 +510,7 @@ const handleClearAll = async () => {
       '清空确认',
       { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' }
     )
-    await axios.delete('/api/alarms/clear-confirmed')
+    await axios.delete('/api/alarms/clear-confirmed', { params: { line: filterLine.value || undefined } })
     ElMessage.success(`已清空 ${confirmedCount} 条已确认的报警`)
     // 刷新列表
     await fetchAlarms()

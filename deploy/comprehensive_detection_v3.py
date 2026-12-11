@@ -44,11 +44,23 @@ CONFIG = {
     'zero_min_duration': 3,
     'zero_max_duration': None,       # None=不限制上限（修复v2的600秒限制）
     'zero_severe_duration': 600,     # 超过此值为"严重跳闸"
-    # 高值异常
+    # 跳闸报警（基于组内平均值）
+    'trip_group_avg_threshold': 3.0,   # 组内平均电流 > 3.0A
+    'trip_self_threshold': 0.7,      # 该辊子电流 < 0.7A
+    'trip_min_duration': 3,          # 持续3秒
+    # 高值异常（卡阻辅助）
     'high_threshold': 9.0,
     'high_min_duration': 3,
-    # 卡阻报警
-    'block_min_duration': 5,
+    # 卡阻报警（基于组内平均值）
+    'block_relative_threshold': 1.30,  # 高于组内平均值30%
+    'block_diff_threshold': 5.0,       # 差值大于5.0A
+    'block_min_duration': 3,           # 持续3秒
+    # 趋势报警（电流持续上升）
+    'trend_min_duration': 60,        # 最小持续60秒
+    'trend_threshold_slope': 0.002,   # 斜率阈值（A/秒）
+    'trend_threshold_diff': 0.5,      # 总变化量阈值（A）
+    'trend_min_current': 3.5,         # 最小电流阈值
+    'trend_max_current': 15.0,      # 最大电流阈值（避免停机后重启误报）
     # 孤立森林
     'if_n_estimators': 100,
     'if_percentile': 80,
@@ -69,7 +81,7 @@ CONFIG = {
     'db_dedup_minutes': 5,
     # 检测周期
     'interval_seconds': 300,
-    'window_minutes': 5,
+    'window_minutes': 10,  # 10分钟窗口 + 5分钟去重 = 5分钟重叠，避免边界漏检
 }
 
 # 配置日志
@@ -492,7 +504,7 @@ class StateExtractor:
 
 # ==================== 完整检测函数 ====================
 
-def full_detection(df, instance_name, speed_avg=None):
+def full_detection(df, instance_name, speed_avg=None, group_avg_values=None):
     """对单个辊道的5分钟窗口进行完整异常检测"""
     detection_results = []
     time_index = df.index
@@ -561,53 +573,213 @@ def full_detection(df, instance_name, speed_avg=None):
     final_anomalies = apply_time_context_constraint(final_anomalies)
     final_anomalies[zero_positions] = True
 
-    # 9. 跳闸报警（修复：不再存current_values，分级告警）
-    i = 0
-    while i < len(current_values):
-        if zero_anomalies[i] and final_anomalies[i]:
-            j = i
-            while j < len(current_values) and zero_anomalies[j] and final_anomalies[j]:
-                j += 1
-            duration = j - i
-            if duration >= CONFIG['zero_min_duration']:
-                alert_type = '严重跳闸报警' if duration >= CONFIG['zero_severe_duration'] else '跳闸报警'
-                detection_results.append({
-                    'start_idx': i, 'end_idx': j - 1,
-                    'start_time': time_index[i], 'end_time': time_index[j - 1],
-                    'duration': (time_index[j - 1] - time_index[i]).total_seconds(),
-                    'alert_type': alert_type,
-                })
-            i = j
+    # 9. 跳闸报警（基于组内平均值 + 分级告警）
+    if group_avg_values is not None and len(group_avg_values) == len(current_values):
+        # 新增停机过滤：如果组平均电流整体过低，判定为停机状态，跳过跳闸报警
+        overall_group_avg = np.mean(group_avg_values)
+        if overall_group_avg < CONFIG['stop_state_current']:
+            logger.info(f'{instance_name} 组平均电流 {overall_group_avg:.2f}A < {CONFIG["stop_state_current"]}A，判定为停机状态，跳过跳闸报警')
+            # 跳过跳闸报警逻辑，但仍保留其他类型报警
+            pass
         else:
-            i += 1
-
-    # 10. 卡阻报警（加入转速辅助判断）
-    # 如果有转速数据且转速极低，可能是产线减速而非卡阻，降低误报
-    skip_block = False
-    if speed_avg is not None and speed_avg < 20:
-        logger.info(f"{instance_name} 转速较低({speed_avg:.2f})，降低卡阻检测灵敏度")
-        skip_block = True
-
-    i = 0
-    while i < len(current_values):
-        if high_value_anomalies[i] and final_anomalies[i]:
-            j = i
-            while j < len(current_values) and high_value_anomalies[j] and final_anomalies[j]:
-                j += 1
-            if (j - i) >= CONFIG['block_min_duration']:
-                # 转速极低时跳过卡阻报警（避免产线减速误报）
-                if skip_block:
-                    logger.info(f"{instance_name} 检测到高电流但转速低({speed_avg:.2f})，跳过卡阻报警")
+            # 新规则：组内平均 > 3.0A 且 该辊子 < 0.7A，持续3秒
+            i = 0
+            while i < len(current_values):
+                if (group_avg_values[i] > CONFIG['trip_group_avg_threshold'] and
+                    current_values[i] < CONFIG['trip_self_threshold']):
+                    j = i
+                    while (j < len(current_values) and
+                           group_avg_values[j] > CONFIG['trip_group_avg_threshold'] and
+                           current_values[j] < CONFIG['trip_self_threshold']):
+                        j += 1
+                    duration = j - i
+                    if duration >= CONFIG['trip_min_duration']:
+                        alert_type = '严重跳闸报警' if duration >= CONFIG['zero_severe_duration'] else '跳闸报警'
+                        detection_results.append({
+                            'start_idx': i, 'end_idx': j - 1,
+                            'start_time': time_index[i], 'end_time': time_index[j - 1],
+                            'duration': (time_index[j - 1] - time_index[i]).total_seconds(),
+                            'alert_type': alert_type,
+                        })
+                    i = j
                 else:
+                    i += 1
+    else:
+        # 旧规则：仅基于单辊电流
+        i = 0
+        while i < len(current_values):
+            if zero_anomalies[i] and final_anomalies[i]:
+                j = i
+                while j < len(current_values) and zero_anomalies[j] and final_anomalies[j]:
+                    j += 1
+                duration = j - i
+                if duration >= CONFIG['zero_min_duration']:
+                    alert_type = '严重跳闸报警' if duration >= CONFIG['zero_severe_duration'] else '跳闸报警'
                     detection_results.append({
                         'start_idx': i, 'end_idx': j - 1,
                         'start_time': time_index[i], 'end_time': time_index[j - 1],
                         'duration': (time_index[j - 1] - time_index[i]).total_seconds(),
-                        'alert_type': '卡阻报警',
+                        'alert_type': alert_type,
                     })
-            i = j
-        else:
-            i += 1
+                i = j
+            else:
+                i += 1
+
+    # 9.5 卡阻早期预警：电流>6A且趋势上升
+    early_warning_threshold = 6.0
+    early_warning_duration = 5
+    i = 0
+    while i < len(current_values) - early_warning_duration:
+        if current_values[i] > early_warning_threshold:
+            # 取5秒窗口，用线性回归判断趋势
+            window_values = current_values[i:i + early_warning_duration + 1]
+            x = np.arange(len(window_values))
+            slope = np.polyfit(x, window_values, 1)[0]
+            # 斜率>0表示上升趋势
+            if slope > 0:
+                j = i + early_warning_duration
+                # 找到趋势上升的结束位置（斜率<=0或结束）
+                while j < len(current_values) - 1:
+                    next_window = current_values[j:j + early_warning_duration + 1]
+                    if len(next_window) < early_warning_duration + 1:
+                        break
+                    next_slope = np.polyfit(np.arange(len(next_window)), next_window, 1)[0]
+                    if next_slope <= 0:
+                        break
+                    j += 1
+                detection_results.append({
+                    'start_idx': i, 'end_idx': min(j, len(current_values) - 1),
+                    'start_time': time_index[i], 'end_time': time_index[min(j, len(current_values) - 1)],
+                    'duration': (time_index[min(j, len(current_values) - 1)] - time_index[i]).total_seconds(),
+                    'alert_type': '卡阻预警',
+                })
+                i = j + 1
+                continue
+        i += 1
+
+    # 10. 卡阻报警（加入转速辅助判断 + 基于组内平均值的相对阈值）
+    # 如果有转速数据且转速极低，可能是产线减速而非卡阻，降低误报
+    skip_block = False
+    if speed_avg is not None and speed_avg < 1.0:
+        logger.info(f"{instance_name} 转速较低({speed_avg:.2f})，降低卡阻检测灵敏度")
+        skip_block = True
+
+    # 10.1 基于组内平均值的卡阻检测（新规则）
+    if group_avg_values is not None and len(group_avg_values) == len(current_values):
+        i = 0
+        while i < len(current_values):
+            # 检查是否满足：电流 > 组均值*1.30 且 电流 - 组均值 > 5.0A
+            if (current_values[i] > group_avg_values[i] * CONFIG['block_relative_threshold'] and
+                current_values[i] - group_avg_values[i] > CONFIG['block_diff_threshold']):
+                j = i
+                while (j < len(current_values) and
+                       current_values[j] > group_avg_values[j] * CONFIG['block_relative_threshold'] and
+                       current_values[j] - group_avg_values[j] > CONFIG['block_diff_threshold']):
+                    j += 1
+                if (j - i) >= CONFIG['block_min_duration']:
+                    if skip_block:
+                        logger.info(f"{instance_name} 检测到相对卡阻但转速低({speed_avg:.2f})，跳过")
+                    else:
+                        detection_results.append({
+                            'start_idx': i, 'end_idx': j - 1,
+                            'start_time': time_index[i], 'end_time': time_index[j - 1],
+                            'duration': (time_index[j - 1] - time_index[i]).total_seconds(),
+                            'alert_type': '卡阻报警',
+                        })
+                i = j
+            else:
+                i += 1
+    else:
+        # 10.2 基于绝对阈值的卡阻检测（旧规则，作为补充）
+        i = 0
+        while i < len(current_values):
+            if high_value_anomalies[i] and final_anomalies[i]:
+                j = i
+                while j < len(current_values) and high_value_anomalies[j] and final_anomalies[j]:
+                    j += 1
+                if (j - i) >= CONFIG['block_min_duration']:
+                    # 转速极低时跳过卡阻报警（避免产线减速误报）
+                    if skip_block:
+                        logger.info(f"{instance_name} 检测到高电流但转速低({speed_avg:.2f})，跳过卡阻报警")
+                    else:
+                        detection_results.append({
+                            'start_idx': i, 'end_idx': j - 1,
+                            'start_time': time_index[i], 'end_time': time_index[j - 1],
+                            'duration': (time_index[j - 1] - time_index[i]).total_seconds(),
+                            'alert_type': '卡阻报警',
+                        })
+                i = j
+            else:
+                i += 1
+
+    # 11. 趋势报警（电流持续上升检测）
+    # 当卡阻条件不满足但电流持续上升时，作为补充检测
+    try:
+        trend_min_duration = CONFIG.get('trend_min_duration', 60)
+        trend_threshold_slope = CONFIG.get('trend_threshold_slope', 0.002)
+        trend_threshold_diff = CONFIG.get('trend_threshold_diff', 0.5)
+        trend_min_current = CONFIG.get('trend_min_current', 3.5)
+        trend_max_current = CONFIG.get('trend_max_current', 15.0)
+        window_size = trend_min_duration  # 使用配置的最小持续时间作为窗口大小
+
+        if len(current_values) >= window_size:
+            from scipy import stats
+            i = 0
+            while i <= len(current_values) - window_size:
+                window_values = current_values[i:i+window_size]
+                window_times = np.arange(window_size)
+
+                # 线性回归计算斜率
+                slope, _, r_value, _, _ = stats.linregress(window_times, window_values)
+                diff = window_values[-1] - window_values[0]
+
+                # 判断是否为持续上升趋势
+                # 增加窗口内最小电流限制，避免停机重启时从0A上升的误报
+                if (slope > trend_threshold_slope and
+                    abs(diff) > trend_threshold_diff and
+                    window_values[0] > trend_min_current and
+                    window_values[-1] < trend_max_current and
+                    np.min(window_values) > 2.0 and
+                    r_value ** 2 > 0.2):
+
+                    # 检查窗口前60秒内是否有停机状态，避免重启误报
+                    if i > 60 and np.any(current_values[max(0, i-60):i] < 2.0):
+                        i += 1
+                        continue
+
+                    # 找到趋势区间的起点和终点
+                    start_idx = i
+                    while start_idx > 0 and current_values[start_idx] > current_values[start_idx - 1] - 0.3:
+                        start_idx -= 1
+
+                    end_idx = i + window_size - 1
+                    while end_idx < len(current_values) - 1 and current_values[end_idx] < current_values[end_idx + 1] + 0.3:
+                        end_idx += 1
+
+                    # 计算扩展后的变化量和斜率
+                    extended_diff = current_values[end_idx] - current_values[start_idx]
+                    extended_duration = (time_index[end_idx] - time_index[start_idx]).total_seconds()
+
+                    # 添加趋势报警
+                    detection_results.append({
+                        'start_idx': start_idx,
+                        'end_idx': end_idx,
+                        'start_time': time_index[start_idx],
+                        'end_time': time_index[end_idx],
+                        'duration': extended_duration,
+                        'alert_type': '电流持续升高',
+                        'slope': float(slope),
+                        'diff': float(extended_diff),
+                    })
+                    logger.info(f"{instance_name} 检测到电流持续升高: {time_index[start_idx]} ~ {time_index[end_idx]}, "
+                                f"持续{extended_duration:.0f}秒, 斜率{slope:.4f}A/s, 变化量{extended_diff:.2f}A")
+
+                    # 跳过已检测的趋势区间，避免重复
+                    i = end_idx + 1
+                else:
+                    i += 1
+    except Exception as e:
+        logger.warning(f"{instance_name} 趋势检测失败: {e}")
 
     return detection_results
 
@@ -777,8 +949,8 @@ def run_detection(db_connector=None):
             for group_name, df in speed_data.items():
                 avg_speed = df['speed'].mean()
                 logger.info(f'组 {group_name} 平均转速: {avg_speed:.2f}')
-                # 如果转速≈0，过滤掉该组所有辊道
-                if avg_speed < 5:
+                # 如果转速≈0（<0.5），过滤掉该组所有辊道
+                if avg_speed < 0.5:
                     logger.info(f'组 {group_name} 转速≈0，判定为停机状态')
         else:
             logger.warning('未获取到转速数据，将仅使用电流数据检测')
@@ -790,18 +962,47 @@ def run_detection(db_connector=None):
             logger.info(f'检测到停棍状态（停机比例 {state_info["stop_ratio"]:.2f} >= {CONFIG["stop_state_ratio"]}），跳过检测')
             return
 
-        # 并行检测（带转速信息）
+        # 并行检测（带转速信息 + 组内平均值）
+        # 先计算各组的组内平均电流（按时间点）
+        group_avg_current = {}
+        for name, df in current_data.items():
+            group_name = instance_group_map.get(name, '')
+            if group_name:
+                if group_name not in group_avg_current:
+                    group_avg_current[group_name] = []
+                group_avg_current[group_name].append(df['current'])
+        
+        # 合并同组所有辊道的电流数据，计算每个时间点的平均值
+        for group_name, series_list in group_avg_current.items():
+            if len(series_list) > 0:
+                # 合并所有series并取平均值
+                combined = pd.concat(series_list, axis=1)
+                group_avg_current[group_name] = combined.mean(axis=1)
+            else:
+                group_avg_current[group_name] = None
+
         def process_roller(name, df):
             # 获取该辊道所属组的转速均值
             group_name = instance_group_map.get(name, '')
             speed_avg = None
             if group_name and group_name in speed_data:
                 speed_avg = speed_data[group_name]['speed'].mean()
-                # 如果转速≈0，跳过该辊道（正常停机）
-                if speed_avg < 5:
+                # 如果转速≈0（<0.5），跳过该辊道（正常停机）
+                if speed_avg < 0.5:
                     logger.info(f'{name} 所属组 {group_name} 转速≈0({speed_avg:.2f})，跳过检测（正常停机）')
                     return name, []
-            alerts = full_detection(df, name, speed_avg)
+            
+            # 获取组内平均电流序列
+            group_avg_values = None
+            if group_name and group_name in group_avg_current and group_avg_current[group_name] is not None:
+                # 对齐时间索引
+                group_avg_series = group_avg_current[group_name]
+                # 取交集时间点的平均值
+                common_index = df.index.intersection(group_avg_series.index)
+                if len(common_index) > 0:
+                    group_avg_values = group_avg_series.reindex(df.index, method='nearest').values
+            
+            alerts = full_detection(df, name, speed_avg, group_avg_values)
             if alerts:
                 logger.info(f'{name} 检测到 {len(alerts)} 个告警')
             return name, alerts
@@ -860,9 +1061,13 @@ def run_detection(db_connector=None):
                         skipped += 1
                         continue
 
-                    alert_time = datetime.datetime.now()
+                    alert_time = alert['start_time']
                     if '跳闸' in alert['alert_type']:
                         desc = f"{instance_name} 检测到{alert['alert_type']}，电流小于{CONFIG['zero_threshold']}A，持续 {alert['duration']:.1f} 秒"
+                    elif '趋势' in alert['alert_type'] or '升高' in alert['alert_type']:
+                        slope = alert.get('slope', 0)
+                        diff = alert.get('diff', 0)
+                        desc = f"{instance_name} 检测到{alert['alert_type']}，斜率{slope:.4f}A/s，变化量{diff:.2f}A，持续 {alert['duration']:.1f} 秒"
                     else:
                         desc = f"{instance_name} 检测到{alert['alert_type']}，电流大于{CONFIG['high_threshold']}A，持续 {alert['duration']:.1f} 秒"
 
