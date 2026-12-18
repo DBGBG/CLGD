@@ -66,6 +66,10 @@
         <el-button plain size="default" @click="handleRefresh" :loading="refreshing" style="margin-left: 8px">
           刷新
         </el-button>
+        <el-button type="primary" plain size="default" @click="openImport" style="margin-left: 8px">
+          <el-icon><Upload /></el-icon>
+          导入映射
+        </el-button>
         <el-button type="warning" plain size="default" @click="exportCsv" style="margin-left: auto">
           <el-icon><Download /></el-icon>
           导出 CSV
@@ -176,6 +180,21 @@
             <span class="code-text">{{ row.roll_code || '—' }}</span>
           </template>
         </el-table-column>
+        <!-- 台账点位列（来自 roller_status_map，可人工校正） -->
+        <el-table-column prop="instance_name" label="台账点位" width="170" fixed="right">
+          <template #default="{ row }">
+            <div class="map-cell">
+              <div>
+                <span v-if="row.instance_name" class="map-name">{{ row.instance_name }}</span>
+                <span v-else class="dim">未映射</span>
+                <div v-if="row.attr_id" class="code-text">attr {{ row.attr_id }}</div>
+              </div>
+              <el-button link type="primary" size="small" @click="openEdit(row)">
+                {{ row.map_id ? '编辑' : '关联' }}
+              </el-button>
+            </div>
+          </template>
+        </el-table-column>
       </el-table>
 
       <!-- 底部说明 -->
@@ -243,17 +262,90 @@
       </el-table>
       <div class="hist-footer">共 {{ histRecords.length }} 条记录（含已下机件）</div>
     </el-dialog>
+
+    <!-- 编码映射编辑弹层 -->
+    <el-dialog v-model="editVisible" title="编辑台账点位映射" width="480px">
+      <div class="edit-context">
+        {{ editForm.line }} · {{ editForm.grp }}/{{ editForm.seq }}
+      </div>
+      <el-form ref="editFormRef" :model="editForm" :rules="editRules" label-width="90px">
+        <el-form-item label="台账设备名" prop="instance_name">
+          <el-input v-model="editForm.instance_name" placeholder="如 LcRt25 / R2150G1-1M1" />
+        </el-form-item>
+        <el-form-item label="attr_id" prop="attr_id">
+          <el-input v-model="editForm.attr_id" placeholder="选填，纯数字电流点位ID" />
+        </el-form-item>
+        <el-form-item label="辊道编码覆盖" prop="roll_code">
+          <el-input v-model="editForm.roll_code" placeholder="留空则用 EHM 原始编码" />
+        </el-form-item>
+        <el-form-item label="电机编码覆盖" prop="motor_code">
+          <el-input v-model="editForm.motor_code" placeholder="留空则用 EHM 原始编码" />
+        </el-form-item>
+        <el-form-item label="备注" prop="description">
+          <el-input v-model="editForm.description" type="textarea" :rows="2" maxlength="255" show-word-limit />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editVisible = false">取消</el-button>
+        <el-button v-if="editingId" type="danger" plain @click="handleDeleteMap">删除映射</el-button>
+        <el-button type="primary" :loading="saving" @click="handleSaveMap">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 批量导入映射弹层 -->
+    <el-dialog v-model="importVisible" title="批量导入编码映射" width="680px">
+      <div class="import-toolbar">
+        <el-radio-group v-model="importMode">
+          <el-radio value="skip">已存在则跳过</el-radio>
+          <el-radio value="overwrite">已存在则覆盖</el-radio>
+        </el-radio-group>
+        <el-button size="small" @click="fileInputRef?.click()">选择 CSV/TXT 文件</el-button>
+        <input ref="fileInputRef" type="file" accept=".csv,.txt" style="display: none" @change="handleFile" />
+      </div>
+      <el-input
+        v-model="importText"
+        type="textarea"
+        :rows="8"
+        placeholder="每行列序：产线、组、序号、台账设备名、attr_id、描述（后三列可省）。支持制表符/逗号分隔，首行表头自动跳过。&#10;例：1#ESP&#9;G1&#9;12&#9;LcRt12&#9;133&#9;1#ESP层冷G1第12台"
+      />
+      <div class="import-preview" v-if="importText.trim()">
+        <el-tag type="success">可导入 {{ importParsed.rows.length }} 行</el-tag>
+        <el-tag v-if="importParsed.errors.length" type="danger" style="margin-left: 8px">
+          格式不符 {{ importParsed.errors.length }} 行
+        </el-tag>
+        <div v-if="importParsed.errors.length" class="import-errors">
+          <div v-for="(e, i) in importParsed.errors.slice(0, 5)" :key="i">{{ e }}</div>
+          <div v-if="importParsed.errors.length > 5">…共 {{ importParsed.errors.length }} 条</div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="importVisible = false">取消</el-button>
+        <el-button type="primary" :loading="importing" :disabled="!importParsed.rows.length" @click="handleImport">
+          导入 {{ importParsed.rows.length }} 行
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
-import { Download } from '@element-plus/icons-vue'
-import { getRollerStatusOverview, getRollerStatusHistory } from '@/api/dashboard'
+import { ref, reactive, computed, onMounted } from 'vue'
+import { Download, Upload } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import type { FormInstance, FormRules } from 'element-plus'
+import {
+  getRollerStatusOverview,
+  getRollerStatusHistory,
+  createRollerStatusMap,
+  updateRollerStatusMap,
+  deleteRollerStatusMap,
+  importRollerStatusMap,
+} from '@/api/dashboard'
 import type {
   RollerStatusRow,
   RollerStatusMeta,
   RollerHistoryRecord,
+  RollerStatusMapPayload,
 } from '@/api/dashboard'
 
 // ==================== 状态 ====================
@@ -410,6 +502,140 @@ function rowClassName({ rowIndex }: any) {
   return rowIndex % 2 === 0 ? '' : 'stripe-row'
 }
 
+// ==================== 编码映射维护 ====================
+
+const editVisible = ref(false)
+const saving = ref(false)
+const editingId = ref<number | null>(null)
+const editFormRef = ref<FormInstance>()
+const editForm = reactive({
+  line: '', grp: '', seq: 0,
+  instance_name: '', attr_id: '', roll_code: '', motor_code: '', description: '',
+})
+const editRules: FormRules = {
+  instance_name: [{ max: 64, message: '不超过 64 字符', trigger: 'blur' }],
+  attr_id: [{ pattern: /^\d*$/, message: 'attr_id 必须为纯数字', trigger: 'blur' }],
+  description: [{ max: 255, message: '不超过 255 字符', trigger: 'blur' }],
+}
+
+const extractError = (e: any): string =>
+  e?.response?.data?.message || e?.message || '操作失败'
+
+function openEdit(row: RollerStatusRow) {
+  editingId.value = row.map_id ?? null
+  editForm.line = row.line || currentLine.value
+  editForm.grp = row.grp
+  editForm.seq = row.seq
+  editForm.instance_name = row.instance_name || ''
+  editForm.attr_id = row.attr_id || ''
+  editForm.roll_code = row.roll_code || ''
+  editForm.motor_code = row.motor_code || ''
+  editForm.description = row.map_description || ''
+  editVisible.value = true
+}
+
+async function handleSaveMap() {
+  if (!editFormRef.value) return
+  await editFormRef.value.validate(async (valid) => {
+    if (!valid) return
+    saving.value = true
+    try {
+      const payload: RollerStatusMapPayload = {
+        line: editForm.line, grp: editForm.grp, seq: editForm.seq,
+        instance_name: editForm.instance_name, attr_id: editForm.attr_id,
+        roll_code: editForm.roll_code, motor_code: editForm.motor_code,
+        description: editForm.description,
+      }
+      if (editingId.value === null) {
+        await createRollerStatusMap(payload)
+        ElMessage.success('映射已新增')
+      } else {
+        await updateRollerStatusMap(editingId.value, payload)
+        ElMessage.success('映射已保存')
+      }
+      editVisible.value = false
+      await fetchData()
+    } catch (e: any) {
+      ElMessage.error(`保存失败：${extractError(e)}`)
+    } finally {
+      saving.value = false
+    }
+  })
+}
+
+async function handleDeleteMap() {
+  if (editingId.value === null) return
+  try {
+    await ElMessageBox.confirm('确认删除该映射？删除后该辊道将回到未映射状态', '删除确认', { type: 'warning' })
+  } catch { return }
+  try {
+    await deleteRollerStatusMap(editingId.value)
+    ElMessage.success('删除成功')
+    editVisible.value = false
+    await fetchData()
+  } catch (e: any) {
+    ElMessage.error(`删除失败：${extractError(e)}`)
+  }
+}
+
+// 批量导入
+const importVisible = ref(false)
+const importing = ref(false)
+const importMode = ref<'skip' | 'overwrite'>('skip')
+const importText = ref('')
+const fileInputRef = ref<HTMLInputElement>()
+
+// 列序：产线/组/序号/台账名/attr_id/描述（后三可省）
+const importParsed = computed(() => {
+  const rows: RollerStatusMapPayload[] = []
+  const errors: string[] = []
+  const lines = importText.value.split(/\r?\n/).map(l => l.trim()).filter(l => l)
+  lines.forEach((line, idx) => {
+    const cells = (line.includes('\t') ? line.split('\t') : line.split(',')).map(c => c.trim())
+    if (idx === 0 && /产线|line/i.test(cells[0])) return
+    const [l, grp, seq, instance_name, attr_id, description] = cells
+    if (!l || !grp || !/^\d+$/.test(seq || '')) {
+      errors.push(`第 ${idx + 1} 行格式不符（需：产线、组、纯数字序号）：${line.slice(0, 60)}`)
+      return
+    }
+    rows.push({ line: l, grp, seq: parseInt(seq), instance_name: instance_name || '', attr_id: attr_id || '', description: description || '' })
+  })
+  return { rows, errors }
+})
+
+function openImport() {
+  importText.value = ''
+  importMode.value = 'skip'
+  importVisible.value = true
+}
+
+function handleFile(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  const reader = new FileReader()
+  reader.onload = () => { importText.value = String(reader.result || '').replace(/^\uFEFF/, '') }
+  reader.readAsText(file, 'utf-8')
+  input.value = ''
+}
+
+async function handleImport() {
+  if (!importParsed.value.rows.length) return
+  importing.value = true
+  try {
+    const res = await importRollerStatusMap(importParsed.value.rows, importMode.value)
+    const d = res.data
+    ElMessage.success(`导入完成：新增 ${d.inserted}、覆盖 ${d.updated}、跳过 ${d.skipped}${d.failed ? `、失败 ${d.failed}` : ''}`)
+    if (d.errors?.length) ElMessage.warning(d.errors[0])
+    importVisible.value = false
+    await fetchData()
+  } catch (e: any) {
+    ElMessage.error(`导入失败：${extractError(e)}`)
+  } finally {
+    importing.value = false
+  }
+}
+
 // ==================== 生命周期 ====================
 
 onMounted(() => fetchData())
@@ -444,4 +670,10 @@ onMounted(() => fetchData())
 .hist-footer { padding: 10px 0; font-size: 12px; color: #999; }
 .alarm-badge { display: inline-block; background: #fff1f0; color: #d83232; padding: 2px 8px; border-radius: 10px; font-weight: 600; font-family: Consolas, Menlo, monospace; }
 .alarm-time { font-size: 12px; color: #666; font-family: Consolas, Menlo, monospace; }
+.map-cell { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.map-name { font-size: 12px; color: #303133; font-weight: 600; }
+.edit-context { padding: 8px 12px; background: #f5f7fa; border-radius: 4px; margin-bottom: 14px; font-size: 13px; color: #606266; font-family: Consolas, Menlo, monospace; }
+.import-toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.import-preview { margin-top: 12px; }
+.import-errors { margin-top: 8px; max-height: 120px; overflow-y: auto; font-size: 12px; color: #f56c6c; line-height: 1.6; }
 </style>

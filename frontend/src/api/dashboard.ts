@@ -206,6 +206,47 @@ export interface RollerStatusRow {
   mileage: number | null
   alarm_count: number | null
   last_alarm: string | null
+  // 来自 roller_status_map 映射表（DB 优先，EHM 兜底）
+  map_id?: number | null
+  instance_name?: string | null
+  attr_id?: string | null
+  map_description?: string | null
+}
+
+/** 编码映射行 */
+export interface RollerStatusMapRow {
+  id: number
+  line: string
+  grp: string
+  seq: number
+  instance_name: string | null
+  attr_id: string | null
+  roll_code: string | null
+  motor_code: string | null
+  description: string | null
+  updated_at: string | null
+}
+
+/** 编码映射提交体 */
+export interface RollerStatusMapPayload {
+  line: string
+  grp: string
+  seq: number | string
+  instance_name?: string
+  attr_id?: string
+  roll_code?: string
+  motor_code?: string
+  description?: string
+}
+
+/** 编码映射批量导入结果 */
+export interface RollerStatusMapImportResult {
+  mode: string
+  inserted: number
+  updated: number
+  skipped: number
+  failed: number
+  errors: string[]
 }
 
 /** 辊道状态元信息 */
@@ -279,6 +320,33 @@ export function getRollerStatusOverview(params?: {
   group?: string; status?: string; kw?: string; sort?: string; order?: string; line?: string
 }): Promise<ApiResponse<RollerStatusOverview>> {
   return request.get('/roller-status', { params })
+}
+
+// ==================== 辊道状态编码映射维护 ====================
+
+/** 获取编码映射列表 */
+export function getRollerStatusMap(line?: string): Promise<ApiResponse<RollerStatusMapRow[]>> {
+  return request.get('/roller-status/map', { params: { line } })
+}
+
+/** 新增编码映射 */
+export function createRollerStatusMap(data: RollerStatusMapPayload): Promise<ApiResponse<RollerStatusMapRow>> {
+  return request.post('/roller-status/map', data)
+}
+
+/** 修改编码映射 */
+export function updateRollerStatusMap(id: number, data: RollerStatusMapPayload): Promise<ApiResponse<RollerStatusMapRow>> {
+  return request.put(`/roller-status/map/${id}`, data)
+}
+
+/** 删除编码映射 */
+export function deleteRollerStatusMap(id: number): Promise<ApiResponse<{ id: number }>> {
+  return request.delete(`/roller-status/map/${id}`)
+}
+
+/** 批量导入编码映射 */
+export function importRollerStatusMap(rows: RollerStatusMapPayload[], mode: 'skip' | 'overwrite'): Promise<ApiResponse<RollerStatusMapImportResult>> {
+  return request.post('/roller-status/map/bulk', { rows, mode }, { timeout: 60000 })
 }
 
 /**

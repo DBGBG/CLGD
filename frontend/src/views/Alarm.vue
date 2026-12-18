@@ -240,9 +240,13 @@ const handleViewChart = async (row: AlarmItem) => {
 
   await nextTick()
 
-  // 查找 attr_id
+  // 查找 attr_id（后端已优先返回真实 attrId；兼容旧数据时回退到名称映射）
   let attrId = row.attrId
   if (!attrId) {
+    // 名称映射为异步加载，冷启动时可能尚未就绪，此处兜底再加载一次
+    if (Object.keys(rollerAttrMap.value).length === 0) {
+      await loadRollerAttrMap()
+    }
     attrId = rollerAttrMap.value[row.instanceName]
   }
   if (!attrId) {
@@ -441,7 +445,7 @@ const handleAcknowledge = async (row: AlarmItem) => {
       '确认报警',
       { confirmButtonText: '确认', cancelButtonText: '取消', type: 'warning' }
     )
-    await axios.post(`/api/alarms/${row.id}/acknowledge`)
+    await axios.post(`/api/alarms/${row.id}/acknowledge`, { line: filterLine.value || undefined })
     ElMessage.success('报警已确认')
     // 刷新列表
     await fetchAlarms()
@@ -485,7 +489,7 @@ const handleDelete = async (row: AlarmItem) => {
       '删除确认',
       { confirmButtonText: '删除', cancelButtonText: '取消', type: 'error' }
     )
-    await axios.delete(`/api/alarms/${row.id}`)
+    await axios.delete(`/api/alarms/${row.id}`, { params: { line: filterLine.value || undefined } })
     ElMessage.success('报警已删除')
     // 刷新列表
     await fetchAlarms()

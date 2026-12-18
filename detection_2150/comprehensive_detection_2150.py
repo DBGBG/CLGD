@@ -10,7 +10,8 @@
 
 2150 现场约束（与 ESP 的差异）：
   - 无转速点位 → 用电流状态机（INVALID/CONSTANT/ACTIVE）+ 活跃度门控替代转速停机过滤
-  - 数据未上传/调试中会出现 0 值与负值常量 → 默认按"未上传空闲态"处理（CONSTANT 不报警），
+  - 数据未上传/调试中会出现 0 值与负值常量 → 默认按"未上传空闲态"处理（CONSTANT 不报警，
+    不参与 R1 跳闸判定；0.2A 等正的近零常量仍可能是真实跳闸残余电流，保留判定），
     abs_mode 开关置 True 后按 |I| 幅值规则检测（现场确认 CT 极性后切换，无需改代码）
   - 层流电机（R2150G{g}-{seq}M{m}）：peer = 同辊道其余电机；卷取机（R2150JQ*）无 peer 规则
 
@@ -23,6 +24,8 @@
   R5 共性问题: 同组同类 ≥60% 且 ≥5 点（卷取机组 ≥3 点）→ 合并为一条
   R6 采集异常(info): 连续 3 个周期 INVALID
   R7 高电流报警: 电流 > 每点位独立绝对阈值（DB meter_ledger.high_threshold，默认 25.0A）持续 ≥5s
+  R8 停机序列抑制: 跳闸/停转候选告警结束后 180s 内，全线活跃比例较告警前下降 ≥25%
+     且绝对活跃比例 ≤35% → 判为停机序列先兆，不报
 
 用法：
   python comprehensive_detection_2150.py            # 常驻循环（300s 周期，启动延迟 150s 错峰 ESP）
@@ -59,6 +62,8 @@ CONFIG = {
     'trip_self_threshold': 0.7,
     'trip_min_duration': 3,
     'trip_severe_duration': 600,
+    'trip_ignore_nonpositive_constant': True,   # 0/负值常量（未上传空闲）不参与跳闸判定
+    'trip_exclude_negative_values': True,       # abs_mode=False 时负值不参与跳闸掩码
     # R2 卡阻（仅层流电机）
     'block_relative_threshold': 1.30,
     'block_diff_threshold': 8.0,      # 2150 组内 std≈3A，正常负载变化差值可达 5~7A，提高到 8A 避免误报
@@ -92,6 +97,13 @@ CONFIG = {
     'common_min_points_coiler': 3,
     # R6 采集异常
     'invalid_streak_alert': 3,
+    # R8 停机序列回溯抑制：跳闸/停转候选告警结束后若全线快速降载，判定为停机序列而非独立故障
+    'shutdown_suppress_enabled': True,
+    'shutdown_lookahead_seconds': 180,      # 告警结束后向后观察窗口
+    'shutdown_pre_seconds': 120,            # 告警前参照窗口（取其中位活跃比例）
+    'shutdown_ratio_drop': 0.25,            # 活跃比例相对告警前下降 ≥ 此值
+    'shutdown_line_ratio_floor': 0.35,      # 且绝对活跃比例 ≤ 此值 → 判定停机序列
+    'shutdown_active_current': 2.0,         # 单点活跃判定电流(A)
     # 数据库（独立表）
     'alert_table': 'roller_alerts_2150',
     'db_dedup_minutes': 5,
@@ -546,9 +558,23 @@ def detect_point(name, df, meta, peer_median, store, peer_rules_enabled, high_th
     is_laminar = meta['kind'] == 'laminar'
     peer_vals = peer_median.values if peer_median is not None else None
 
+    # 未上传空闲：0/负值常量不参与跳闸判定（正的小常量如 0.2A 仍可能是真实跳闸残余电流）
+    idle_nonpositive_constant = False
+    if state == 'CONSTANT' and len(values) > 0:
+        try:
+            idle_nonpositive_constant = bool(np.nanmax(values) <= 0.0)
+        except Exception:
+            idle_nonpositive_constant = False
+    skip_trip_idle = idle_nonpositive_constant and CONFIG.get('trip_ignore_nonpositive_constant', True)
+
     # R1 跳闸 / 严重跳闸（peer 活跃而自身近零）
-    if is_laminar and peer_rules_enabled and peer_vals is not None:
-        trip_mask = (mag < CONFIG['trip_self_threshold']) & (peer_vals >= CONFIG['trip_peer_threshold'])
+    if is_laminar and peer_rules_enabled and peer_vals is not None and not skip_trip_idle:
+        if CONFIG.get('trip_exclude_negative_values', True):
+            valid_self = mag >= 0  # abs_mode=False 时负值视为未上传/极性异常，不参与跳闸
+        else:
+            valid_self = np.ones(len(mag), dtype=bool)
+        trip_mask = valid_self & (mag < CONFIG['trip_self_threshold']) & \
+            (peer_vals >= CONFIG['trip_peer_threshold'])
         for st, en, dur in segments_from_mask(trip_mask, index, CONFIG['trip_min_duration']):
             if dur >= CONFIG['trip_severe_duration']:
                 alerts.append({'alert_type': '严重跳闸报警', 'start_time': st, 'end_time': en, 'duration': dur,
@@ -665,6 +691,41 @@ def detect_all(current_data, ledger, store, thresholds=None):
             logger.error(f'检测 {name} 出错: {e}')
             all_results[name] = []
 
+    # R8 停机序列回溯抑制：跳闸/停转候选告警结束后若全线快速降载，判定为停机序列而非独立故障
+    # 新判据（避免原固定 70% 高于正常活跃比导致抑制常开）：
+    #   告警前参照活跃比(pre_ref) - 告警后最小值 >= shutdown_ratio_drop
+    #   且 告警后最小值 <= shutdown_line_ratio_floor
+    shutdown_suppressed = 0
+    if CONFIG['shutdown_suppress_enabled'] and current_data:
+        frames = []
+        for _n, _df in current_data.items():
+            if _df is None or _df.empty:
+                continue
+            frames.append((_df['current'] > CONFIG['shutdown_active_current']).astype(float).rename(_n))
+        if frames:
+            act = pd.concat(frames, axis=1)
+            ratio = (act.sum(axis=1) / act.notna().sum(axis=1)).sort_index()
+            la = datetime.timedelta(seconds=CONFIG['shutdown_lookahead_seconds'])
+            pre_win = datetime.timedelta(seconds=CONFIG.get('shutdown_pre_seconds', 120))
+            drop_thr = float(CONFIG.get('shutdown_ratio_drop', 0.25))
+            floor_thr = float(CONFIG.get('shutdown_line_ratio_floor', 0.35))
+            for _n, alerts in all_results.items():
+                kept = []
+                for a in alerts:
+                    if a['alert_type'] in ('跳闸报警', '严重跳闸报警', '停转候选'):
+                        pre = ratio[(ratio.index <= a['start_time']) & (ratio.index > a['start_time'] - pre_win)]
+                        pre_ref = float(pre.median()) if len(pre) else float('nan')
+                        seg = ratio[(ratio.index > a['end_time']) & (ratio.index <= a['end_time'] + la)]
+                        if len(seg) and np.isfinite(pre_ref):
+                            post_min = float(seg.min())
+                            if (pre_ref - post_min) >= drop_thr and post_min <= floor_thr:
+                                shutdown_suppressed += 1
+                                logger.info(f"R8 停机序列抑制: {_n} [{a['alert_type']}] 告警后活跃最低 {post_min:.0%}，"
+                                            f"较告警前 {pre_ref:.0%} 下降 {pre_ref - post_min:.0%}（≥{drop_thr:.0%} 且 ≤{floor_thr:.0%}）")
+                                continue
+                    kept.append(a)
+                all_results[_n] = kept
+
     # R5 共性问题：同组同类报警点位 ≥60% 且 ≥5（卷取机组 ≥3）→ 合并为一条
     common_issues = []
     groups = {}
@@ -709,7 +770,7 @@ def detect_all(current_data, ledger, store, thresholds=None):
         all_results[name] = kept
 
     info = {'line_active_ratio': line_active_ratio, 'line_idle': line_idle,
-            'states': states, 'suppressed': suppressed,
+            'states': states, 'suppressed': suppressed, 'shutdown_suppressed': shutdown_suppressed,
             'group_peer_enabled': group_peer_enabled}
     return all_results, common_issues, info
 
@@ -906,7 +967,13 @@ def write_alerts(db, all_results, common_issues, ledger, desc_map):
                 m_start = min(existing['start_time'], alert['start_time'])
                 m_end = max(existing['end_time'], alert['end_time'])
                 m_dur = (m_end - m_start).total_seconds()
-                if db.merge_alert(existing['id'], m_start, m_end, m_dur, desc):
+                # 合并后的描述必须用合并后的时长，避免 duration=662s 而描述仍写"持续121秒"
+                merged_alert = dict(alert)
+                merged_alert['start_time'] = m_start
+                merged_alert['end_time'] = m_end
+                merged_alert['duration'] = m_dur
+                merged_desc = build_description(name, merged_alert, desc_map)
+                if db.merge_alert(existing['id'], m_start, m_end, m_dur, merged_desc):
                     merged += 1
                 continue
             if db.find_exact_alert(name, alert['alert_type'], alert['start_time'], alert['end_time']):
@@ -958,7 +1025,7 @@ def run_detection(db_connector=None, end_dt=None, data_override=None, ledger=Non
         logger.info(f"状态机: ACTIVE={state_counts['ACTIVE']} CONSTANT={state_counts['CONSTANT']} "
                     f"INVALID={state_counts['INVALID']} | 全线活跃比例 {info['line_active_ratio']:.2%}"
                     f"{'（整线空闲，peer 规则已抑制）' if info['line_idle'] else ''}")
-        logger.info(f'本轮告警: {n_alerts} 条 | 共性问题 {len(common_issues)} 个 | 跨类型抑制 {info["suppressed"]} 条')
+        logger.info(f'本轮告警: {n_alerts} 条 | 共性问题 {len(common_issues)} 个 | 跨类型抑制 {info["suppressed"]} 条 | 停机序列抑制 {info.get("shutdown_suppressed", 0)} 条')
         for ci in common_issues:
             logger.info(f"共性问题: {ci['group']} [{ci['issue_type']}] 影响 {ci['affected_count']} 点")
 

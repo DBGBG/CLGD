@@ -291,6 +291,17 @@ let alarmChart: echarts.ECharts | null = null
 let ringChannelChart: echarts.ECharts | null = null
 let ringMotorChart: echarts.ECharts | null = null
 let refreshTimer: ReturnType<typeof setInterval> | null = null
+let currentFetching = false
+let lastSpeedFetch = 0
+
+// 电流刷新间隔(ms)：URL ?refresh= 优先，其次环境变量，默认 1000（1 秒）
+const getCurrentRefreshMs = () => {
+  const q = Number(new URLSearchParams(window.location.search).get('refresh'))
+  if (Number.isFinite(q) && q >= 200 && q <= 60000) return q
+  const envVal = Number(import.meta.env.VITE_CURRENT_REFRESH_MS)
+  if (Number.isFinite(envVal) && envVal >= 200 && envVal <= 60000) return envVal
+  return 1000
+}
 
 // 设备统计数据
 const equipStats = ref<EquipmentStats>({
@@ -548,6 +559,8 @@ const fetchReplaceStats = async () => {
 
 // 获取辊道电流数据
 const fetchCurrentData = async (showLoading = true) => {
+  if (currentFetching) return
+  currentFetching = true
   try {
     if (showLoading) loading.value = true
     const res = await getCurrentData(currentLine.value) as any
@@ -581,6 +594,7 @@ const fetchCurrentData = async (showLoading = true) => {
   } catch (error) {
     console.error('获取电流数据失败:', error)
   } finally {
+    currentFetching = false
     loading.value = false
   }
 }
@@ -744,11 +758,17 @@ onMounted(async () => {
     ringMotorChart?.resize()
   })
 
-  // 定时刷新电流数据和转速数据（每 10 秒），不显示 loading
+  // 定时刷新电流数据和转速数据（电流间隔可配置 ?refresh=ms / VITE_CURRENT_REFRESH_MS，默认 1 秒），不显示 loading
+  const refreshMs = getCurrentRefreshMs()
+  lastSpeedFetch = Date.now()
   refreshTimer = setInterval(() => {
+    if (document.hidden) return
     fetchCurrentData(false)
-    fetchSpeedData()
-  }, 10000)
+    if (Date.now() - lastSpeedFetch >= 10000) {
+      lastSpeedFetch = Date.now()
+      fetchSpeedData()
+    }
+  }, refreshMs)
 })
 
 onUnmounted(() => {

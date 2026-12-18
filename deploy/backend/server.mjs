@@ -23,6 +23,8 @@ let speedDataCacheTime = 0
 
 // 外部 API 配置（单个点位最新数据）
 const API_URL_BATCH = 'https://iip.rizhaosteel.com/di-api/dacoo-api/openApi/exRedisManage/recentVal/batch?appKey=240622160158015900001'
+// 外部 API 配置（历史点位数据，支持短时间窗查询，500ms 粒度）
+const API_URL_QUERY_ATTRS = 'https://iip.rizhaosteel.com/di-api/dacoo-api/openApi/exDataManage/queryByAttrIds?appKey=240622160158015900001'
 
 // MySQL 数据库配置
 const DB_CONFIG = {
@@ -105,6 +107,52 @@ async function initDatabase() {
       const [cntRows] = await connection.execute('SELECT COUNT(*) as count FROM meter_ledger')
       if (cntRows[0].count === 0) {
         console.error('[警告] meter_ledger 表为空，电流监测将无点位可展示，请在「设备台账」页导入或录入数据')
+      }
+
+      // 辊道状态编码映射表：EHM 的 line+grp+seq ↔ 台账 instance_name/attr_id，支持人工校正
+      await connection.execute(`CREATE TABLE IF NOT EXISTS roller_status_map (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        line VARCHAR(16) NOT NULL COMMENT '产线(1#ESP/2150等)',
+        grp VARCHAR(8) NOT NULL COMMENT '组(G1/G2等)',
+        seq INT NOT NULL COMMENT '辊道序号',
+        instance_name VARCHAR(64) NULL COMMENT '台账设备名(如 LcRt25)',
+        attr_id VARCHAR(32) NULL COMMENT '电流点位attr_id',
+        roll_code VARCHAR(64) NULL COMMENT '辊道编码覆盖(空则用EHM值)',
+        motor_code VARCHAR(64) NULL COMMENT '电机编码覆盖(空则用EHM值)',
+        description VARCHAR(255) NULL COMMENT '备注描述',
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+        UNIQUE KEY uk_line_grp_seq (line, grp, seq)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='辊道状态编码↔台账点位映射(人工维护)'`)
+      // 启动时补齐映射（INSERT IGNORE 不覆盖人工编辑，只补充缺失项）
+      {
+        const [led] = await connection.execute(
+          "SELECT instance_name, attr_id FROM meter_ledger WHERE GDMC LIKE '1ESP%' OR GDMC LIKE '2150%'")
+        const groupOrder = Object.keys(GROUP_SIZES)
+        let seeded = 0
+        for (const item of led) {
+          const name = item.instance_name || ''
+          let key = null
+          const m = name.match(/^LcRt(\d+)$/i)
+          if (m) {
+            const idx = parseInt(m[1])
+            let offset = 0
+            for (const grp of groupOrder) {
+              const size = GROUP_SIZES[grp]
+              if (idx <= offset + size) { key = ['1#ESP', grp, idx]; break }
+              offset += size
+            }
+          } else {
+            const m2 = name.match(/^R2150G(\d+)-(\d+)M\d+$/)
+            if (m2) key = ['2150', `G${m2[1]}`, parseInt(m2[2])]
+          }
+          if (!key) continue
+          const [ir] = await connection.execute(
+            'INSERT IGNORE INTO roller_status_map (line, grp, seq, instance_name, attr_id) VALUES (?, ?, ?, ?, ?)',
+            [key[0], key[1], key[2], key[0] === '2150' ? `R2150G${key[1].slice(1)}-${key[2]}` : name, item.attr_id || null]
+          )
+          seeded += ir.affectedRows
+        }
+        if (seeded) console.log(`[INFO] roller_status_map 补齐播种 ${seeded} 条台账↔EHM编码映射`)
       }
     } finally {
       connection.release()
@@ -313,6 +361,105 @@ async function fetchCurrentDataFromApi() {
   return result
 }
 
+// ==================== 实时轮询（短窗 queryByAttrIds → 内存快照） ====================
+// 默认每 1000ms 轮询一次；环境变量 REALTIME_POLL_MS=0 可关闭并退回 recentVal/batch + 30s 缓存。
+const REALTIME_POLL_MS = Math.max(0, Number(process.env.REALTIME_POLL_MS ?? 1000))
+const REALTIME_WINDOW_SEC = Math.max(1, Number(process.env.REALTIME_WINDOW_SEC || 3))
+const QUERY_BATCH_LIMIT = 210
+
+let realtimeSnapshot = null
+let realtimePolling = false
+const realtimeStats = {
+  enabled: REALTIME_POLL_MS > 0,
+  pollMs: REALTIME_POLL_MS,
+  windowSec: REALTIME_WINDOW_SEC,
+  seq: 0,
+  lastPollMs: null,
+  lastError: null,
+  lastDataTs: null,
+  pointCount: 0,
+}
+
+async function pollRealtimeOnce() {
+  const t0 = Date.now()
+  const data = await getRollerData()
+  const attrIds = data
+    .filter(item => !(item.GDMC && item.GDMC.includes('ZS')))
+    .map(item => parseInt(item.attr_id))
+    .filter(Boolean)
+  const endMs = Date.now()
+  const startMs = endMs - REALTIME_WINDOW_SEC * 1000
+  const batches = []
+  for (let i = 0; i < attrIds.length; i += QUERY_BATCH_LIMIT) {
+    batches.push(attrIds.slice(i, i + QUERY_BATCH_LIMIT))
+  }
+  const results = await Promise.all(batches.map(async (batch) => {
+    const resp = await fetch(API_URL_QUERY_ATTRS, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        map: Object.fromEntries(batch.map(id => [String(id), null])),
+        startTime: String(startMs),
+        endTime: String(endMs),
+      }),
+    })
+    if (!resp.ok) throw new Error(`queryByAttrIds HTTP ${resp.status}`)
+    const json = await resp.json()
+    if (String(json.code) !== '0') throw new Error(json.message || 'queryByAttrIds error')
+    return json.data || []
+  }))
+  const latest = {}
+  let maxTs = 0
+  for (const records of results) {
+    if (!Array.isArray(records)) continue
+    for (const rec of records) {
+      const ts = Number(rec.time) || 0
+      if (!ts) continue
+      for (const [key, val] of Object.entries(rec)) {
+        if (key === 'time' || val === null || val === undefined) continue
+        const v = parseFloat(val)
+        if (!Number.isFinite(v)) continue
+        const prev = latest[key]
+        if (!prev || ts > prev.ts) latest[key] = { ts, value: v }
+        if (ts > maxTs) maxTs = ts
+      }
+    }
+  }
+  const currentMap = {}
+  for (const [k, tv] of Object.entries(latest)) currentMap[k] = tv.value
+  if (Object.keys(currentMap).length === 0) throw new Error('queryByAttrIds 返回空数据')
+  realtimeSnapshot = {
+    currentMap,
+    timestamp: maxTs > 0 ? new Date(maxTs).toISOString() : new Date().toISOString(),
+    fetchedAt: Date.now(),
+    seq: realtimeStats.seq + 1,
+  }
+  realtimeStats.seq = realtimeSnapshot.seq
+  realtimeStats.lastPollMs = Date.now() - t0
+  realtimeStats.lastDataTs = maxTs
+  realtimeStats.pointCount = Object.keys(currentMap).length
+  realtimeStats.lastError = null
+}
+
+function startRealtimePoller() {
+  if (!REALTIME_POLL_MS) return
+  const tick = async () => {
+    if (realtimePolling) return
+    realtimePolling = true
+    try {
+      await pollRealtimeOnce()
+    } catch (e) {
+      realtimeStats.lastError = e.message
+      console.error('[REALTIME] 短窗轮询失败（沿用旧快照）:', e.message)
+    } finally {
+      realtimePolling = false
+    }
+  }
+  setTimeout(tick, 300)
+  setInterval(tick, REALTIME_POLL_MS)
+}
+startRealtimePoller()
+
 // 获取电流数据（优先从外部 API，失败则返回 null）
 async function getCurrentData(line) {
   // 2#~5#ESP 点位未接入：返回 EHM 占位辊道，电流为 null（前端显示 -）
@@ -325,7 +472,14 @@ async function getCurrentData(line) {
     return currentData
   }
   const data = await getRollerData()
-  const apiResult = await fetchCurrentDataFromApi()
+  let apiResult
+  const realtimeFresh = REALTIME_POLL_MS > 0 && realtimeSnapshot &&
+    (Date.now() - realtimeSnapshot.fetchedAt) <= Math.max(REALTIME_POLL_MS * 3, 5000)
+  if (realtimeFresh) {
+    apiResult = { currentMap: realtimeSnapshot.currentMap, timestamp: realtimeSnapshot.timestamp }
+  } else {
+    apiResult = await fetchCurrentDataFromApi()
+  }
   const currentMap = apiResult.currentMap || {}
   const apiTimestamp = apiResult.timestamp || new Date().toISOString()
   const currentData = {}
@@ -439,6 +593,19 @@ app.get('/api/speed', async (req, res) => {
   } catch (error) {
     res.status(500).json({ code: 500, message: error.message, data: null })
   }
+})
+
+// API: 实时轮询状态（调试/压测用）
+app.get('/api/realtime/status', (req, res) => {
+  res.json({
+    code: 0,
+    message: 'success',
+    data: {
+      ...realtimeStats,
+      snapshotAgeMs: realtimeSnapshot ? Date.now() - realtimeSnapshot.fetchedAt : null,
+      dataTimestamp: realtimeSnapshot ? realtimeSnapshot.timestamp : null,
+    },
+  })
 })
 
 // API: 获取指定组的电流数据
@@ -1028,7 +1195,10 @@ app.get('/api/alarms', async (req, res) => {
     const table = alertTable(line)
     const connection = await pool.getConnection()
     try {
-      let query = `SELECT id, instance_name, alert_type, alert_time, start_time, end_time, duration, description, status
+      // 通过 instance_name 关联台账解析真实 attr_id：报警表未存 attr_id（尤其 2150 卷取机点位），
+      // 若返回 null，前端需依赖异步加载的 /api/current 名称映射，冷启动或映射缺失时历史曲线会查不到电流
+      let query = `SELECT id, instance_name, alert_type, alert_time, start_time, end_time, duration, description, status,
+         (SELECT m.attr_id FROM meter_ledger m WHERE m.instance_name = ${table}.instance_name LIMIT 1) AS ledger_attr_id
          FROM ${table}
          WHERE duration >= 3`
       const params = []
@@ -1059,7 +1229,7 @@ app.get('/api/alarms', async (req, res) => {
         message: 'success',
         data: rows.map(row => ({
           id: row.id,
-          attrId: null,
+          attrId: row.ledger_attr_id ? parseInt(row.ledger_attr_id) : null,
           instanceName: row.instance_name,
           groupName: null,
           alertType: row.alert_type,
@@ -1482,26 +1652,35 @@ async function getAlarmStatsByRoller() {
          WHERE duration >= 3
          GROUP BY instance_name`
       )
-      // 映射 instance_name (LcRt1~140) → grp/seq
+      // 映射 instance_name → grp/seq：优先用 DB 映射表（人工校正），无则回退 GROUP_SIZES 连续推算
+      let nameToKey = {}
+      try {
+        const map = await getRollerStatusMap()
+        for (const m of Object.values(map)) {
+          if (m.instance_name) nameToKey[m.instance_name.toLowerCase()] = `${m.grp}/${m.seq}`
+        }
+      } catch { /* 表不存在/DB异常时回退推算 */ }
       const groupOrder = Object.keys(GROUP_SIZES)
       for (const row of rows) {
         const name = row.instance_name || ''
-        const match = name.match(/^LcRt(\d+)$/i)
-        if (!match) continue
-        const idx = parseInt(match[1])
-        // 计算所属组和序号
-        let offset = 0
-        for (const grp of groupOrder) {
-          const size = GROUP_SIZES[grp]
-          if (idx <= offset + size) {
-            const seq = idx - offset
-            stats[`${grp}/${seq}`] = {
-              count: row.cnt,
-              last_time: row.last_time ? new Date(row.last_time).toISOString().slice(0, 19).replace('T', ' ') : null,
-            }
-            break
+        let key = nameToKey[name.toLowerCase()]
+        if (!key) {
+          const match = name.match(/^LcRt(\d+)$/i)
+          if (!match) continue
+          const idx = parseInt(match[1])
+          let offset = 0
+          for (const grp of groupOrder) {
+            const size = GROUP_SIZES[grp]
+            // EHM seq 为全局连续编号（G2 从 49 起），key 直接用 LcRt 号
+            if (idx <= offset + size) { key = `${grp}/${idx}`; break }
+            offset += size
           }
-          offset += size
+        }
+        if (key) {
+          stats[key] = {
+            count: row.cnt,
+            last_time: row.last_time ? new Date(row.last_time).toISOString().slice(0, 19).replace('T', ' ') : null,
+          }
         }
       }
     } finally {
@@ -1754,6 +1933,8 @@ async function refreshEhmData() {
       const p = path.join(__dirname, 'roller_status_cache.json')
       fs.writeFileSync(p, JSON.stringify({ rows: _ehm.rows, meta: _ehm.meta, histIndex: _ehm.histIndex, byEntity: _ehm.byEntity }), 'utf-8')
     } catch (e) { console.log('[EHM] cache save err:', e.message) }
+    // 每次 EHM 刷新后同步编码到映射表（不阻断主流程）
+    syncRsMapCodes().catch(e => console.log('[编码映射] 同步失败:', e.message))
   } catch (e) {
     console.log('[EHM] build err:', e.message)
     _ehmLastFail = Date.now()
@@ -1802,6 +1983,8 @@ if (_startupCache) {
 }
 refreshEhmSingleFlight().catch(() => {})
 setInterval(() => { refreshEhmSingleFlight().catch(() => {}) }, EHM_CACHE_TTL)
+// 启动兜底：若 EHM API 不可达，用本地缓存行同步编码入表（等待 initDatabase 建表完成）
+setTimeout(() => { syncRsMapCodes().catch(() => {}) }, 20000)
 
 function buildOverview(data, group, statusF, kw, sort, order, line = null) {
   const { rows, meta, histIndex } = data
@@ -1836,12 +2019,290 @@ function csvEscape(val) {
   return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s
 }
 
-// GET /api/roller-status → overview
+// ==================== 辊道状态编码映射（roller_status_map）====================
+
+let _rsMap = null
+let _rsMapTs = 0
+const RS_MAP_TTL = 60 * 1000
+
+// 加载映射表 → { 'line|grp|seq': {instance_name, attr_id, roll_code, motor_code, description} }
+async function getRollerStatusMap(force = false) {
+  const now = Date.now()
+  if (!force && _rsMap && (now - _rsMapTs) < RS_MAP_TTL) return _rsMap
+  const connection = await pool.getConnection()
+  try {
+    const [rows] = await connection.execute(
+      'SELECT id, line, grp, seq, instance_name, attr_id, roll_code, motor_code, description, updated_at FROM roller_status_map'
+    )
+    _rsMap = {}
+    for (const r of rows) {
+      _rsMap[`${r.line}|${r.grp}|${r.seq}`] = {
+        id: r.id, line: r.line, grp: r.grp, seq: r.seq,
+        instance_name: r.instance_name, attr_id: r.attr_id,
+        roll_code: r.roll_code, motor_code: r.motor_code,
+        description: r.description, updated_at: r.updated_at,
+      }
+    }
+    _rsMapTs = now
+    return _rsMap
+  } finally {
+    connection.release()
+  }
+}
+
+function invalidateRsMapCache() { _rsMap = null }
+
+// 将 EHM 已有的辊道/电机编码同步写入 roller_status_map：
+//   缺失行自动补建；roll_code/motor_code 仅在 NULL 时填充（COALESCE 不覆盖人工编辑）
+async function syncRsMapCodes() {
+  const rows = _ehm.rows || []
+  if (!rows.length) return
+  const connection = await pool.getConnection()
+  try {
+    let inserted = 0, filled = 0
+    for (const r of rows) {
+      if (!r.line || !r.grp || r.seq == null) continue
+      const [res] = await connection.execute(
+        `INSERT INTO roller_status_map (line, grp, seq, roll_code, motor_code)
+         VALUES (?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           roll_code = COALESCE(roll_code, VALUES(roll_code)),
+           motor_code = COALESCE(motor_code, VALUES(motor_code))`,
+        [r.line, r.grp, r.seq, r.roll_code || null, r.motor_code || null]
+      )
+      if (res.affectedRows === 1) inserted++
+      else if (res.affectedRows === 2) filled++
+    }
+    if (inserted || filled) {
+      invalidateRsMapCache()
+      console.log(`[编码映射] 同步EHM编码: 新增${inserted}行, 填充编码${filled}行`)
+    }
+  } finally {
+    connection.release()
+  }
+}
+
+// 从数据库点表 meter_ledger 派生默认映射（保持现有 GROUP_SIZES 对应关系不变）
+// 实测 EHM seq 为全局连续编号：G1=1~48, G2=49~94, G3=95~140，即 seq == LcRt 号
+// 2150: R2150G{g}-{r}M{m} → G{g}/{r}（辊道级）
+function deriveLedgerMap(ledger) {
+  const derived = {}
+  const groupOrder = Object.keys(GROUP_SIZES)
+  for (const item of ledger || []) {
+    const name = item.instance_name || ''
+    const m = name.match(/^LcRt(\d+)$/i)
+    if (m) {
+      const idx = parseInt(m[1])
+      let offset = 0
+      for (const grp of groupOrder) {
+        const size = GROUP_SIZES[grp]
+        if (idx <= offset + size) {
+          // EHM 的 seq 就是全局号 LcRt{idx}（G2 从 49 起），非组内序号
+          const key = `1#ESP|${grp}|${idx}`
+          if (!derived[key]) derived[key] = { instance_name: name, attr_id: item.attr_id || null }
+          break
+        }
+        offset += size
+      }
+      continue
+    }
+    const m2 = name.match(/^R2150G(\d+)-(\d+)M\d+$/)
+    if (m2) {
+      const key = `2150|G${m2[1]}|${m2[2]}`
+      if (!derived[key]) derived[key] = { instance_name: `R2150G${m2[1]}-${m2[2]}`, attr_id: null }
+    }
+  }
+  return derived
+}
+
+// 映射行校验
+function validateRsMapRow(body) {
+  const errors = []
+  const line = String(body.line || '').trim()
+  const grp = String(body.grp || '').trim()
+  const seq = parseInt(body.seq)
+  if (!line || line.length > 16) errors.push('产线(line)必填，如 1#ESP/2150')
+  if (!grp || grp.length > 8) errors.push('组(grp)必填，如 G1')
+  if (!Number.isInteger(seq) || seq < 1 || seq > 999) errors.push('辊道序号(seq)必须为 1~999 整数')
+  const instance_name = String(body.instance_name || '').trim()
+  const attr_id = String(body.attr_id || '').trim()
+  if (instance_name.length > 64) errors.push('台账设备名不超过 64 字符')
+  if (attr_id && !/^\d+$/.test(attr_id)) errors.push('attr_id 必须为纯数字')
+  const description = String(body.description || '').trim()
+  if (description.length > 255) errors.push('描述不超过 255 字符')
+  return { errors, row: { line, grp, seq, instance_name, attr_id, roll_code: String(body.roll_code || '').trim(), motor_code: String(body.motor_code || '').trim(), description } }
+}
+
+// API: 获取所有映射记录（支持 line 筛选）
+app.get('/api/roller-status/map', async (req, res) => {
+  try {
+    const map = await getRollerStatusMap(true)
+    let rows = Object.values(map)
+    if (req.query.line) rows = rows.filter(r => r.line === req.query.line)
+    rows.sort((a, b) => a.line.localeCompare(b.line) || (parseInt(a.grp.slice(1)) || 0) - (parseInt(b.grp.slice(1)) || 0) || a.seq - b.seq)
+    res.json({ code: 0, message: 'success', data: rows })
+  } catch (error) {
+    console.error('查询编码映射失败:', error.message)
+    res.status(500).json({ code: 500, message: error.message, data: [] })
+  }
+})
+
+// API: 新增映射
+app.post('/api/roller-status/map', async (req, res) => {
+  try {
+    const { errors, row } = validateRsMapRow(req.body || {})
+    if (errors.length) return res.status(400).json({ code: 400, message: errors.join('；'), data: null })
+    const connection = await pool.getConnection()
+    try {
+      await connection.execute(
+        `INSERT INTO roller_status_map (line, grp, seq, instance_name, attr_id, roll_code, motor_code, description)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [row.line, row.grp, row.seq, row.instance_name || null, row.attr_id || null,
+         row.roll_code || null, row.motor_code || null, row.description || null]
+      )
+      invalidateRsMapCache()
+      res.json({ code: 0, message: '新增成功', data: row })
+    } catch (e) {
+      if (String(e.message).includes('Duplicate')) {
+        return res.status(400).json({ code: 400, message: `该产线+组+序号已存在(${row.line} ${row.grp}/${row.seq})，请直接编辑`, data: null })
+      }
+      throw e
+    } finally {
+      connection.release()
+    }
+  } catch (error) {
+    console.error('新增编码映射失败:', error.message)
+    res.status(500).json({ code: 500, message: error.message, data: null })
+  }
+})
+
+// API: 修改映射
+app.put('/api/roller-status/map/:id', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id)
+    if (!Number.isInteger(id)) return res.status(400).json({ code: 400, message: '无效的映射 ID', data: null })
+    const { errors, row } = validateRsMapRow(req.body || {})
+    if (errors.length) return res.status(400).json({ code: 400, message: errors.join('；'), data: null })
+    const connection = await pool.getConnection()
+    try {
+      const [result] = await connection.execute(
+        `UPDATE roller_status_map SET line=?, grp=?, seq=?, instance_name=?, attr_id=?, roll_code=?, motor_code=?, description=? WHERE id=?`,
+        [row.line, row.grp, row.seq, row.instance_name || null, row.attr_id || null,
+         row.roll_code || null, row.motor_code || null, row.description || null, id]
+      )
+      if (result.affectedRows === 0) return res.status(404).json({ code: 404, message: '映射记录不存在', data: null })
+      invalidateRsMapCache()
+      res.json({ code: 0, message: '修改成功', data: { id, ...row } })
+    } finally {
+      connection.release()
+    }
+  } catch (error) {
+    console.error('修改编码映射失败:', error.message)
+    res.status(500).json({ code: 500, message: error.message, data: null })
+  }
+})
+
+// API: 删除映射
+app.delete('/api/roller-status/map/:id', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id)
+    if (!Number.isInteger(id)) return res.status(400).json({ code: 400, message: '无效的映射 ID', data: null })
+    const connection = await pool.getConnection()
+    try {
+      const [result] = await connection.execute('DELETE FROM roller_status_map WHERE id = ?', [id])
+      if (result.affectedRows === 0) return res.status(404).json({ code: 404, message: '映射记录不存在', data: null })
+      invalidateRsMapCache()
+      res.json({ code: 0, message: '删除成功', data: { id } })
+    } finally {
+      connection.release()
+    }
+  } catch (error) {
+    console.error('删除编码映射失败:', error.message)
+    res.status(500).json({ code: 500, message: error.message, data: null })
+  }
+})
+
+// API: 批量导入映射（按 line+grp+seq 判重，mode=skip/overwrite）
+app.post('/api/roller-status/map/bulk', async (req, res) => {
+  try {
+    const { rows, mode } = req.body || {}
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ code: 400, message: 'rows 必须为非空数组', data: null })
+    }
+    if (rows.length > 2000) return res.status(400).json({ code: 400, message: '单次导入不超过 2000 行', data: null })
+    const importMode = mode === 'overwrite' ? 'overwrite' : 'skip'
+    const map = await getRollerStatusMap(true)
+    let inserted = 0, updated = 0, skipped = 0
+    const errors = []
+    const connection = await pool.getConnection()
+    try {
+      for (let i = 0; i < rows.length; i++) {
+        const { errors: rowErrors, row } = validateRsMapRow(rows[i] || {})
+        if (rowErrors.length) { errors.push(`第 ${i + 1} 行: ${rowErrors.join('；')}`); continue }
+        const key = `${row.line}|${row.grp}|${row.seq}`
+        const hit = map[key]
+        if (hit) {
+          if (importMode === 'skip') { skipped++; continue }
+          await connection.execute(
+            `UPDATE roller_status_map SET instance_name=?, attr_id=?, roll_code=?, motor_code=?, description=? WHERE id=?`,
+            [row.instance_name || null, row.attr_id || null, row.roll_code || null, row.motor_code || null, row.description || null, hit.id]
+          )
+          updated++
+        } else {
+          await connection.execute(
+            `INSERT INTO roller_status_map (line, grp, seq, instance_name, attr_id, roll_code, motor_code, description)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [row.line, row.grp, row.seq, row.instance_name || null, row.attr_id || null,
+             row.roll_code || null, row.motor_code || null, row.description || null]
+          )
+          inserted++
+        }
+      }
+    } finally {
+      connection.release()
+    }
+    if (inserted || updated) invalidateRsMapCache()
+    console.log(`[编码映射] 批量导入 mode=${importMode} 新增${inserted} 覆盖${updated} 跳过${skipped} 失败${errors.length}`)
+    res.json({
+      code: 0, message: '导入完成',
+      data: { mode: importMode, inserted, updated, skipped, failed: errors.length, errors: errors.slice(0, 50) },
+    })
+  } catch (error) {
+    console.error('批量导入编码映射失败:', error.message)
+    res.status(500).json({ code: 500, message: error.message, data: null })
+  }
+})
+
+// GET /api/roller-status → overview（合并 DB 映射：DB 优先，EHM 兜底）
 app.get('/api/roller-status', async (req, res) => {
   try {
     const data = await getEhmData()
     const { group, status: sf, kw, sort, order, line } = req.query
     const ov = buildOverview(data, group || 'all', sf || 'all', kw || null, sort || 'seq', order || 'asc', line || null)
+    // 合并编码映射：手工表(roller_status_map)优先 → 点表(meter_ledger)派生兜底 → EHM 原始值
+    try {
+      const map = await getRollerStatusMap()
+      const derived = deriveLedgerMap(await getRollerData())
+      if (ov.rows) {
+        for (const r of ov.rows) {
+          const key = `${r.line}|${r.grp}|${r.seq}`
+          const m = map[key]
+          if (m) {
+            r.map_id = m.id
+            r.instance_name = m.instance_name || derived[key]?.instance_name || null
+            r.attr_id = m.attr_id || derived[key]?.attr_id || null
+            r.map_description = m.description || null
+            if (m.roll_code) r.roll_code = m.roll_code
+            if (m.motor_code) r.motor_code = m.motor_code
+          } else if (derived[key]) {
+            r.instance_name = derived[key].instance_name
+            r.attr_id = derived[key].attr_id
+          }
+        }
+      }
+    } catch (e) {
+      console.error('[警告] 编码映射合并失败(不影响主数据):', e.message)
+    }
     res.json({ code: 0, message: 'success', data: ov })
   } catch (error) {
     console.error('辊道状态查询失败:', error.message)

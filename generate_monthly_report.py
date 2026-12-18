@@ -79,6 +79,8 @@ DB_CONFIG = {
 }
 OLLAMA_URL = 'http://127.0.0.1:11434/api/generate'
 OLLAMA_MODEL = 'qwen3.5:4b'
+# 单段生成超时（秒）；9b 在纯 CPU 上单段约 590s，可经环境变量调大做 A/B
+OLLAMA_TIMEOUT = int(os.environ.get('OLLAMA_TIMEOUT', '900'))
 BACKEND_URL = 'http://localhost:8080'
 REPORT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reports')
 GROUP_SIZES = {'G1': 48, 'G2': 46, 'G3': 46}
@@ -1741,13 +1743,13 @@ def call_ollama(prompt, model=OLLAMA_MODEL, max_retries=2, num_predict=700):
                     'stop': ['\n\n\n'],
                 },
             }
-            resp = requests.post(OLLAMA_URL, json=payload, timeout=900)
+            resp = requests.post(OLLAMA_URL, json=payload, timeout=OLLAMA_TIMEOUT)
             think_disabled = True
             if resp.status_code == 400 and 'think' in resp.text:
                 # 旧版本 Ollama 不认 think 字段，去掉后重试一次
                 payload.pop('think', None)
                 think_disabled = False
-                resp = requests.post(OLLAMA_URL, json=payload, timeout=900)
+                resp = requests.post(OLLAMA_URL, json=payload, timeout=OLLAMA_TIMEOUT)
             if resp.status_code != 200:
                 print(f"  ⚠ Ollama 返回 {resp.status_code}")
                 if attempt < max_retries:
@@ -1769,7 +1771,7 @@ def call_ollama(prompt, model=OLLAMA_MODEL, max_retries=2, num_predict=700):
             print("  ⚠ 无法连接 Ollama，请确认 ollama serve 已运行")
             return None
         except requests.exceptions.Timeout:
-            print("  ⚠ Ollama 超时 (900s)")
+            print(f"  ⚠ Ollama 超时 ({OLLAMA_TIMEOUT}s)")
             if attempt < max_retries:
                 print(f"    第 {attempt} 次重试...")
                 time.sleep(5)

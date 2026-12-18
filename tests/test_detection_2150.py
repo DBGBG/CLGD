@@ -247,3 +247,120 @@ def test_baseline_ema_convergence(tmp_path):
     assert 4.0 < later < 4.5  # 向新工况漂移但未跳变
     assert later > first
     assert store.get(name)['samples'] > det.CONFIG['baseline_min_samples']
+
+
+# ==================== 回归：0/负值常量未上传空闲不触发跳闸 ====================
+
+def test_nonpositive_constant_idle_motor_no_trip(tmp_path):
+    """同辊道其余电机活跃时，恒为 0 或 -59.26 的未上传空闲点不应报跳闸。"""
+    ledger = make_ledger(n_rollers=4)
+    base = {p['instance_name']: active_values(seed=i) for i, p in enumerate(ledger)}
+    target = ledger[0]['instance_name']
+    for bad_const in (0.0, -59.26):
+        data = {k: make_df(v) for k, v in base.items()}
+        data[target] = make_df([bad_const] * 600)
+        results, _, _ = run_detect(ledger, data, make_store(tmp_path))
+        types = [a['alert_type'] for a in results[target]]
+        assert '跳闸报警' not in types and '严重跳闸报警' not in types, f'{bad_const}A 不应报跳闸，实际 {types}'
+        # 其他真实运行电机也不应被误报
+        for p in ledger[1:]:
+            assert '跳闸报警' not in [a['alert_type'] for a in results[p['instance_name']]]
+
+
+def test_negative_dips_do_not_count_as_trip(tmp_path):
+    """abs_mode=False 时负值（极性/未上传）不参与跳闸掩码。"""
+    ledger = make_ledger(n_rollers=4)
+    data = {p['instance_name']: make_df(active_values(seed=i)) for i, p in enumerate(ledger)}
+    target = ledger[0]['instance_name']
+    values = active_values(seed=3)
+    values[200:260] = -30.0  # 运行中出现负值毛刺/极性异常
+    data[target] = make_df(values)
+    results, _, _ = run_detect(ledger, data, make_store(tmp_path))
+    assert '跳闸报警' not in [a['alert_type'] for a in results[target]]
+
+
+# ==================== 回归：R8 停机序列抑制新判据 ====================
+
+def test_r8_not_suppress_when_normal_active_ratio_below_old_70pct(tmp_path):
+    """正常活跃比例只有 50%（< 旧阈值70%）时，真实跳闸不应被 R8 误抑制。"""
+    ledger = make_ledger(n_rollers=4, motors=2)  # 8 点位
+    data = {}
+    for i, p in enumerate(ledger):
+        name = p['instance_name']
+        roller = p['roller_key']
+        if roller in ('R2150G1-1', 'R2150G1-2'):
+            data[name] = make_df(active_values(seed=i))
+        else:
+            data[name] = make_df([0.0] * 600)  # 一半点位未上传空闲 → 活跃比约 50%
+    target = 'R2150G1-1M1'
+    vals = active_values(seed=7)
+    vals[100:250] = 0.2  # 运行→近零 150s，之后恢复
+    data[target] = make_df(vals)
+    results, _, info = run_detect(ledger, data, make_store(tmp_path))
+    types = [a['alert_type'] for a in results[target]]
+    assert '跳闸报警' in types, f'真实跳闸不应被压制，实际 {types}'
+    assert info['shutdown_suppressed'] == 0
+
+
+def test_r8_suppresses_on_line_shutdown(tmp_path):
+    """跳闸后全线下切（活跃比从 100% 跌到 ≈0%）→ R8 应判定为停机序列并抑制。"""
+    ledger = make_ledger(n_rollers=4, motors=2)
+    target = 'R2150G1-1M1'
+    data = {}
+    for i, p in enumerate(ledger):
+        arr = active_values(seed=i)
+        if p['instance_name'] == target:
+            arr[100:] = 0.2        # 目标电机 100s 后停转
+        else:
+            arr[250:] = 0.1        # 250s 后整线全部停转（停机序列）
+        data[p['instance_name']] = make_df(arr)
+    results, _, info = run_detect(ledger, data, make_store(tmp_path))
+    types = [a['alert_type'] for a in results[target]]
+    assert '跳闸报警' not in types and '严重跳闸报警' not in types
+    assert info['shutdown_suppressed'] >= 1
+
+
+# ==================== 回归：合并告警描述使用合并后时长 ====================
+
+class _FakeDB:
+    def __init__(self, existing):
+        self.existing = existing
+        self.merged = None
+        self.inserted = []
+
+    def check_recent_alert(self, *a, **k):
+        return False
+
+    def find_overlapping_alert(self, *a, **k):
+        return self.existing
+
+    def merge_alert(self, alert_id, start, end, dur, desc):
+        self.merged = (alert_id, start, end, dur, desc)
+        return True
+
+    def find_exact_alert(self, *a, **k):
+        return False
+
+    def insert_alert(self, *a, **k):
+        self.inserted.append(a)
+        return 1
+
+
+def test_merge_alert_description_uses_merged_duration(tmp_path):
+    ledger = make_ledger(n_rollers=1, motors=1)
+    name = ledger[0]['instance_name']
+    t1 = T0.to_pydatetime()
+    t_old_start = t1
+    t_old_end = (T0 + pd.Timedelta(seconds=60)).to_pydatetime()
+    t_new_start = (T0 + pd.Timedelta(seconds=30)).to_pydatetime()
+    t_new_end = (T0 + pd.Timedelta(seconds=300)).to_pydatetime()
+    existing = {'id': 42, 'start_time': t_old_start, 'end_time': t_old_end, 'duration': 60.0}
+    alert = {'alert_type': '跳闸报警', 'start_time': t_new_start, 'end_time': t_new_end,
+             'duration': 270.0, 'detail': 'peer 中位电流≥3.0A 期间自身<0.7A'}
+    db = _FakeDB(existing)
+    det.write_alerts(db, {name: [alert]}, [], ledger, {})
+    assert db.merged is not None
+    _, ms, me, mdur, mdesc = db.merged
+    assert mdur == 300.0  # 合并后总时长 = end - start = 300s
+    assert '持续 300.0 秒' in mdesc, f'合并描述应使用合并后时长，实际: {mdesc}'
+    assert mdesc.startswith('[2150-v1]')
